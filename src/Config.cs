@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
-using System.Web.Script.Serialization;
 
 namespace SysInfoDash
 {
@@ -34,6 +33,8 @@ namespace SysInfoDash
         public double Opacity = 1.0;         // 窗口不透明度 0.2~1.0
         public bool ClickThrough = false;    // 鼠标穿透：点击穿透到下层窗口（桌面挂件模式）
         public string[] DockMetrics = new string[] { "cpu", "netdown" };   // 靠边把手上显示的指标（最多 2 个）
+        public string DockEdgeName = "none";   // 贴边位置：none / left / right / top / bottom（重启后恢复）
+        public bool DockCollapsed = false;     // 上次退出时是否处于“把手折叠”状态
         public int PosX = -1;
         public int PosY = -1;
 
@@ -80,34 +81,56 @@ namespace SysInfoDash
             {
                 if (File.Exists(ConfigPath))
                 {
-                    JavaScriptSerializer ser = new JavaScriptSerializer();
-                    AppConfig loaded = ser.Deserialize<AppConfig>(File.ReadAllText(ConfigPath, Encoding.UTF8));
-                    if (loaded != null)
+                    // 用自带的 JsonMini 而不是 JavaScriptSerializer：
+                    // 后者要额外加载 System.Web.Extensions 程序集并反射建类型，
+                    // 实测占掉了启动里 40ms 左右（配置本身只有 450 字节）。
+                    Dictionary<string, object> root =
+                        JsonMini.ParseObject(File.ReadAllText(ConfigPath, Encoding.UTF8));
+                    if (root != null)
                     {
-                        if (!String.IsNullOrEmpty(loaded.Theme)) c.Theme = loaded.Theme;
-                        if (!String.IsNullOrEmpty(loaded.Unit)) c.Unit = loaded.Unit;
-                        if (loaded.FontSize > 0) c.FontSize = loaded.FontSize;
-                        c.AutoStart = loaded.AutoStart;
-                        c.StartHidden = loaded.StartHidden;
-                        c.TopMost = loaded.TopMost;
-                        if (loaded.Opacity > 0.05 && loaded.Opacity <= 1.0) c.Opacity = loaded.Opacity;
-                        c.ClickThrough = loaded.ClickThrough;
-                        if (loaded.DockMetrics != null && loaded.DockMetrics.Length > 0)
-                            c.DockMetrics = loaded.DockMetrics;
-                        c.PosX = loaded.PosX;
-                        c.PosY = loaded.PosY;
-                        if (loaded.Show != null)
-                            foreach (KeyValuePair<string, bool> kv in loaded.Show)
-                                c.Show[kv.Key] = kv.Value;
-                        if (loaded.Mode != null)
-                            foreach (KeyValuePair<string, string> kv in loaded.Mode)
-                                c.Mode[kv.Key] = kv.Value;
+                        string s;
+                        s = JsonMini.GetString(root, "Theme", "");
+                        if (s != "") c.Theme = s;
+                        s = JsonMini.GetString(root, "Unit", "");
+                        if (s != "") c.Unit = s;
+                        double fs = JsonMini.GetNumber(root, "FontSize", 0);
+                        if (fs > 0) c.FontSize = (float)fs;
+                        c.AutoStart = JsonMini.GetBool(root, "AutoStart", c.AutoStart);
+                        c.StartHidden = JsonMini.GetBool(root, "StartHidden", c.StartHidden);
+                        c.TopMost = JsonMini.GetBool(root, "TopMost", c.TopMost);
+                        double op = JsonMini.GetNumber(root, "Opacity", 0);
+                        if (op > 0.05 && op <= 1.0) c.Opacity = op;
+                        c.ClickThrough = JsonMini.GetBool(root, "ClickThrough", c.ClickThrough);
+
+                        List<object> dm = JsonMini.GetArray(root, "DockMetrics");
+                        if (dm != null)
+                        {
+                            List<string> ids = new List<string>();
+                            foreach (object o in dm) if (o is string) ids.Add((string)o);
+                            if (ids.Count > 0) c.DockMetrics = ids.ToArray();
+                        }
+                        s = JsonMini.GetString(root, "DockEdgeName", "");
+                        if (s != "") c.DockEdgeName = s;
+                        c.DockCollapsed = JsonMini.GetBool(root, "DockCollapsed", c.DockCollapsed);
+                        c.PosX = (int)JsonMini.GetNumber(root, "PosX", c.PosX);
+                        c.PosY = (int)JsonMini.GetNumber(root, "PosY", c.PosY);
+
+                        Dictionary<string, object> show = JsonMini.GetObject(root, "Show");
+                        if (show != null)
+                            foreach (KeyValuePair<string, object> kv in show)
+                                if (kv.Value is bool) c.Show[kv.Key] = (bool)kv.Value;
+
+                        Dictionary<string, object> mode = JsonMini.GetObject(root, "Mode");
+                        if (mode != null)
+                            foreach (KeyValuePair<string, object> kv in mode)
+                                if (kv.Value is string) c.Mode[kv.Key] = (string)kv.Value;
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 配置损坏时退回默认值
+                // 配置损坏时退回默认值，但要留证据（以前这里静默吞掉，排查时无从下手）
+                AppLog.Warn("config-load", ex);
             }
             return c;
         }
@@ -118,12 +141,80 @@ namespace SysInfoDash
             {
                 string dir = Path.GetDirectoryName(ConfigPath);
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                File.WriteAllText(ConfigPath, ser.Serialize(this), Encoding.UTF8);
+
+                StringBuilder sb = new StringBuilder();
+                sb.Append("{\"Theme\":").Append(JsonMini.Quote(Theme));
+                sb.Append(",\"Unit\":").Append(JsonMini.Quote(Unit));
+                sb.Append(",\"FontSize\":").Append(JsonMini.Number(FontSize));
+                sb.Append(",\"AutoStart\":").Append(JsonMini.Bool(AutoStart));
+                sb.Append(",\"StartHidden\":").Append(JsonMini.Bool(StartHidden));
+                sb.Append(",\"TopMost\":").Append(JsonMini.Bool(TopMost));
+                sb.Append(",\"Opacity\":").Append(JsonMini.Number(Opacity));
+                sb.Append(",\"ClickThrough\":").Append(JsonMini.Bool(ClickThrough));
+                sb.Append(",\"DockMetrics\":[");
+                for (int i = 0; i < DockMetrics.Length; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(JsonMini.Quote(DockMetrics[i]));
+                }
+                sb.Append(']');
+                sb.Append(",\"DockEdgeName\":").Append(JsonMini.Quote(DockEdgeName));
+                sb.Append(",\"DockCollapsed\":").Append(JsonMini.Bool(DockCollapsed));
+                sb.Append(",\"PosX\":").Append(PosX.ToString());
+                sb.Append(",\"PosY\":").Append(PosY.ToString());
+                AppendMap(sb, "Show", Show);
+                AppendStringMap(sb, "Mode", Mode);
+                sb.Append('}');
+                string json = sb.ToString();
+
+                // 原子写：先写临时文件再替换，避免断电/崩溃时留下半截 JSON 导致配置全丢
+                string tmp = ConfigPath + ".tmp";
+                File.WriteAllText(tmp, json, Encoding.UTF8);
+                try
+                {
+                    if (File.Exists(ConfigPath))
+                    {
+                        File.Replace(tmp, ConfigPath, null);
+                        return;
+                    }
+                }
+                catch
+                {
+                    // File.Replace 在个别文件系统上不可用，退回“复制覆盖”
+                }
+                File.Copy(tmp, ConfigPath, true);
+                try { File.Delete(tmp); } catch { }
             }
-            catch
+            catch (Exception ex)
             {
+                AppLog.Warn("config-save", ex);
             }
+        }
+
+        private static void AppendMap(StringBuilder sb, string name, Dictionary<string, bool> map)
+        {
+            sb.Append(",\"").Append(name).Append("\":{");
+            bool first = true;
+            foreach (KeyValuePair<string, bool> kv in map)
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(JsonMini.Quote(kv.Key)).Append(':').Append(JsonMini.Bool(kv.Value));
+            }
+            sb.Append('}');
+        }
+
+        private static void AppendStringMap(StringBuilder sb, string name, Dictionary<string, string> map)
+        {
+            sb.Append(",\"").Append(name).Append("\":{");
+            bool first = true;
+            foreach (KeyValuePair<string, string> kv in map)
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(JsonMini.Quote(kv.Key)).Append(':').Append(JsonMini.Quote(kv.Value));
+            }
+            sb.Append('}');
         }
     }
 }

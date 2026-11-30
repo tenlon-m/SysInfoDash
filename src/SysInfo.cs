@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -6,9 +7,13 @@ using System.Linq;
 using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Globalization;
+using System.Net;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32;
+using System.Reflection;
 
 namespace SysInfoDash
 {
@@ -24,6 +29,7 @@ namespace SysInfoDash
     public class SysInfoSnapshot
     {
         public float CpuUsage = 0f;          // %
+        public bool CpuValid = false;        // false 表示这一轮还没取到有效的 CPU 间隔，UI 应显示占位而不是 0%
         public float CpuMhz = 0f;            // 当前频率 MHz
         public float CpuMaxMhz = 0f;         // 标称最大频率 MHz
         public float? CpuTemp = null;        // °C
@@ -39,7 +45,9 @@ namespace SysInfoDash
         public double NetUpBps = 0;          // 发送字节/秒
         public double NetDownPeak = 0;
         public double NetUpPeak = 0;
-        public long NetLinkBits = 0;         // 参与统计的网卡链路速率总和（bit/s），用于把手按“链路利用率”显示网速
+        public long NetLinkBits = 0;         // 参与统计的物理网卡中最高链路速率（bit/s），仅供兼容/兜底
+        public double NetDownRatio = 0;      // 0~1：各物理网卡“接收链路利用率”的最大值
+        public double NetUpRatio = 0;        // 0~1：各物理网卡“发送链路利用率”的最大值
         public List<DiskInfo> Disks = new List<DiskInfo>();
         public double DiskReadBps = 0;
         public double DiskWriteBps = 0;
@@ -52,8 +60,16 @@ namespace SysInfoDash
     /// </summary>
     public class SysInfoCollector : IDisposable
     {
-        private PerformanceCounter _cpuPerf;
+        private PerformanceCounter _cpuPerf;      // 只在 GetSystemTimes 不可用时才按需创建
+        private bool _countersReady;      // 性能计数器是否已在后台初始化完成
         private PerformanceCounter _cpuFreqPct;
+
+        // CPU 利用率用 GetSystemTimes 两次差分（稳定、零 PDH 开销）
+        private ulong _prevCpuIdle;
+        private ulong _prevCpuTotal;
+        private bool _cpuTimesInit;
+        private float _lastCpuUsage;
+        private bool _hasValidCpu;
         // 网络流量改用 NetworkInterface 累计字节数做差值，避免 PerformanceCounter 取不到值导致数字不变
         private DateTime _netPrevTime = DateTime.MinValue;
         private ulong _netPrevDown = 0;
@@ -84,7 +100,23 @@ namespace SysInfoDash
         // 显存容量（专用/共享总量），由后台线程一次性获取
         private ulong _gpuDedTotalMB;
         private ulong _gpuSharedTotalMB;
+        // 显存当前用量缓存：2 秒采集一次，但每秒都生成快照，
+        // 必须缓存上次采集值，否则奇数秒快照里用量为 0，导致条状图/数值每秒闪烁
+        private ulong _gpuDedUsedMB;
+        private ulong _gpuSharedUsedMB;
         private double _peakDown, _peakUp;
+
+        // 采样间隔：500ms。CPU/内存/网络/磁盘这类指标对突发更敏感，1s 会让网速条看起来“一格一格跳”；
+        // GPU（2s）与温度（5s）仍按各自周期取，避免驱动调用过频。
+        private const int SampleIntervalMs = 500;
+
+        // 峰值衰减：原来每秒衰减 3%（0.93），改成 500ms 后用 sqrt(0.93) 保持同样的半衰速度
+        private const double PeakDecayPerTick = 0.9644;
+
+        // 每块物理网卡的上一次累计字节数：用于按“单网卡链路利用率”算把手条，
+        // 避免把多块网卡（尤其是 10Gbps 的 WSL/虚拟网卡）速率相加后把比例压到接近 0。
+        private class NetPrev { public ulong Down, Up; public DateTime Time; }
+        private readonly Dictionary<string, NetPrev> _netPrev = new Dictionary<string, NetPrev>();
 
         private volatile SysInfoSnapshot _current;
         private Thread _worker;
@@ -94,31 +126,26 @@ namespace SysInfoDash
 
         public SysInfoCollector()
         {
+            // 只做“便宜”的初始化：读一下 CPU 标称频率（注册表，几毫秒）。
+            // 性能计数器（Processor / GPU 分类探测 / 磁盘实例）都要几百毫秒，
+            // 全部挪到后台采集线程的第一次迭代里做（InitCounters），
+            // 这样窗口不必等它们，先把界面画出来。
             try { _cpuMaxMhz = ReadCpuMaxMhz(); }
             catch { _cpuMaxMhz = 0f; }
-
-            try { _cpuPerf = new PerformanceCounter("Processor", "% Processor Time", "_Total"); _cpuPerf.NextValue(); }
-            catch { _cpuPerf = null; }
-
-            try { _cpuFreqPct = new PerformanceCounter("Processor Information", "% of Maximum Frequency", "_Total"); _cpuFreqPct.NextValue(); }
-            catch { _cpuFreqPct = null; }
-
-            try { _gpuEngineAvailable = PerformanceCounterCategory.Exists("GPU Engine"); }
-            catch { _gpuEngineAvailable = false; }
-
-            try { _gpuAdapterMemAvailable = PerformanceCounterCategory.Exists("GPU Adapter Memory"); }
-            catch { _gpuAdapterMemAvailable = false; }
 
             _nvidiaAvailable = File.Exists(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.System), "nvidia-smi.exe"));
 
-            RefreshNetInstances();
-            RefreshDiskInstances();
-
-            // 后台获取显存容量（注册表/WMI/dxdiag）
+            // 后台获取显存容量（注册表/WMI/dxdiag；命中缓存时几乎不耗时）。
+            // 延后 2 秒再开始：WMI 首次初始化会明显抢 CPU，和采集线程的 PDH 初始化撞在一起，
+            // 会让“第一次出数”晚好几秒。显存总量晚 2 秒到不影响观感（此时用量已经在刷）。
             try
             {
-                Thread capThread = new Thread(QueryGpuCapacityOnce);
+                Thread capThread = new Thread(delegate()
+                {
+                    Thread.Sleep(2000);
+                    QueryGpuCapacityOnce();
+                });
                 capThread.IsBackground = true;
                 capThread.Start();
             }
@@ -129,11 +156,49 @@ namespace SysInfoDash
             _worker.Start();
         }
 
+        /// <summary>
+        /// 建立性能计数器与实例列表。放在后台线程执行：历史上仅两个 Processor 计数器
+        /// 就要 340ms（偶发 4.5 秒），占满了原本属于“窗口出现”的时间。
+        /// 现在 CPU 利用率改用 GetSystemTimes 自己差分，不再建 Processor 计数器。
+        /// </summary>
+        private void InitCounters()
+        {
+            if (_countersReady) return;
+            Stopwatch sw = Stopwatch.StartNew();
+            long m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+
+            // CPU：只做一次时间基线（微秒级），后面每轮差分算利用率
+            PrimeCpuTimes();
+            m0 = sw.ElapsedMilliseconds;
+
+            try { _cpuFreqPct = new PerformanceCounter("Processor Information", "% of Maximum Frequency", "_Total"); _cpuFreqPct.NextValue(); }
+            catch (Exception ex) { _cpuFreqPct = null; AppLog.Warn("cpu-freq-init", ex); }
+            m1 = sw.ElapsedMilliseconds;
+
+            try { _gpuEngineAvailable = PerformanceCounterCategory.Exists("GPU Engine"); }
+            catch { _gpuEngineAvailable = false; }
+
+            try { _gpuAdapterMemAvailable = PerformanceCounterCategory.Exists("GPU Adapter Memory"); }
+            catch { _gpuAdapterMemAvailable = false; }
+            m2 = sw.ElapsedMilliseconds;
+
+            RefreshNetInstances();
+            RefreshDiskInstances();
+            m3 = sw.ElapsedMilliseconds;
+
+            _countersReady = true;
+            AppLog.Info("collector init: cpuBase=" + m0 + "ms cpuFreq=" + (m1 - m0) + "ms gpuCat=" + (m2 - m1)
+                + "ms netdisk=" + (m3 - m2) + "ms total=" + m3 + "ms (background)");
+        }
+
         // ---------------- 后台采集循环 ----------------
 
         private void WorkerLoop()
         {
             int tick = 0;
+            try { InitCounters(); }
+            catch (Exception ex) { AppLog.Warn("collector-init", ex); }
+
             while (!_stop)
             {
                 try
@@ -146,9 +211,11 @@ namespace SysInfoDash
                     UpdateNet(s);
                     UpdateDisk(s);
 
-                    // 鏄惧瓨瀹归噺姣忔閮藉～鍏咃紙瀹归噺鐢卞悗鍙颁竴娆℃€ц幏鍙栵級锛岄伩鍏嶅叡浜闅?UpdateGpu 鑺傚鎶栧姩
+                    // 显存用量每轮都填充（容量由后台一次性获取），避免共享/专用显存数值随 GPU 采集周期抖动
                     s.GpuDedTotalMB = _gpuDedTotalMB;
                     s.GpuSharedTotalMB = _gpuSharedTotalMB;
+                    s.GpuDedUsedMB = _gpuDedUsedMB;
+                    s.GpuSharedUsedMB = _gpuSharedUsedMB;
 
                     if (now - _lastGpuMs >= 2000) { UpdateGpu(s); _lastGpuMs = now; }
                     if (now - _lastTempMs >= 5000) { UpdateTemp(s); _lastTempMs = now; }
@@ -175,11 +242,12 @@ namespace SysInfoDash
                         RefreshDiskInstances();
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // 单轮采集失败不影响后续轮次
+                    // 单轮采集失败不影响后续轮次，但要留痕（同标签 60 秒只记一次）
+                    AppLog.Warn("collect-loop", ex);
                 }
-                Thread.Sleep(1000);
+                Thread.Sleep(SampleIntervalMs);
             }
         }
 
@@ -202,17 +270,30 @@ namespace SysInfoDash
 
         private void UpdateCpu(SysInfoSnapshot s)
         {
-            try
+            float v = SampleCpuPercent();
+            if (v == -1f)   // 只有 GetSystemTimes 本身失败才退回性能计数器（-2 表示“还没拿到有效间隔”）
             {
-                if (_cpuPerf != null)
+                // GetSystemTimes 不可用（几乎不会发生）才退回性能计数器，且按需创建
+                try
                 {
-                    float v = (float)_cpuPerf.NextValue();
-                    if (v < 0) v = 0; if (v > 100) v = 100;
-                    s.CpuUsage = v;
+                    if (_cpuPerf == null)
+                    {
+                        _cpuPerf = new PerformanceCounter("Processor", "% Processor Time", "_Total");
+                        _cpuPerf.NextValue();
+                    }
+                    v = (float)_cpuPerf.NextValue();
                 }
+                catch (Exception ex) { AppLog.Warn("cpu-counter", ex); }
             }
-            catch { }
-
+            if (v >= 0f)
+            {
+                if (v > 100f) v = 100f;
+                _lastCpuUsage = v;
+                _hasValidCpu = true;
+            }
+            // 还没拿到过有效值（例如刚启动那不到一秒）就标记为无效：UI 显示占位符，而不是假的 0%
+            s.CpuValid = _hasValidCpu;
+            s.CpuUsage = _hasValidCpu ? _lastCpuUsage : 0f;
             float mhz = _cpuMaxMhz;
             if (_cpuFreqPct != null)
             {
@@ -221,10 +302,54 @@ namespace SysInfoDash
                     float pct = (float)_cpuFreqPct.NextValue();
                     if (pct > 0f && _cpuMaxMhz > 0f) mhz = _cpuMaxMhz * (pct / 100f);
                 }
-                catch { }
+                catch (Exception ex) { AppLog.Warn("cpu-freq", ex); }
             }
             s.CpuMhz = mhz;
             s.CpuMaxMhz = _cpuMaxMhz;
+        }
+
+        /// <summary>
+        /// 用 GetSystemTimes 的两次差值算 CPU 利用率（内核时间里已含空闲时间，
+        /// 所以 忙碌 = (kernel + user) - idle）。返回值语义：-1 = 系统调用失败；-2 = 还没有有效间隔（首次或过短）。
+        /// 选它的原因：性能计数器 "Processor\% Processor Time" 在本机实测会偶发返回精确的 0
+        /// （真实占用 5%~8% 时也报 0），而 GetSystemTimes 只是两次内核时间戳相减，稳定且几乎零开销。
+        /// </summary>
+        private float SampleCpuPercent()
+        {
+            NativeMethods.FILETIME idle, kernel, user;
+            if (!NativeMethods.GetSystemTimes(out idle, out kernel, out user)) return -1f;
+
+            ulong i = NativeMethods.ToUInt64(idle);
+            ulong t = NativeMethods.ToUInt64(kernel) + NativeMethods.ToUInt64(user);
+            if (!_cpuTimesInit)
+            {
+                _prevCpuIdle = i;
+                _prevCpuTotal = t;
+                _cpuTimesInit = true;
+                return -2f;
+            }
+
+            ulong di = i - _prevCpuIdle;
+            ulong dt = t - _prevCpuTotal;
+            _prevCpuIdle = i;
+            _prevCpuTotal = t;
+            if (dt == 0) return -2f;
+            if (dt < 500000UL) return -2f;   // 间隔太短（例如刚建立基线就采样）算出来的值全是噪声
+
+            double busy = (double)(dt - di) * 100.0 / (double)dt;
+            if (busy < 0) busy = 0;
+            if (busy > 100) busy = 100;
+            return (float)busy;
+        }
+
+        /// <summary>建立 CPU 时间基线（构造函数/初始化阶段调用，之后每轮才有差值可用）。</summary>
+        private void PrimeCpuTimes()
+        {
+            NativeMethods.FILETIME idle, kernel, user;
+            if (!NativeMethods.GetSystemTimes(out idle, out kernel, out user)) return;
+            _prevCpuIdle = NativeMethods.ToUInt64(idle);
+            _prevCpuTotal = NativeMethods.ToUInt64(kernel) + NativeMethods.ToUInt64(user);
+            _cpuTimesInit = true;
         }
 
         // ---------------- 内存 ----------------
@@ -242,42 +367,121 @@ namespace SysInfoDash
 
         // ---------------- 网络 ----------------
 
-        private static bool IsVirtualNic(string name)
+        // 判断是否为“非物理”网卡：虚拟交换机 / 虚拟机 / VPN / 隧道 / 蓝牙 PAN 等。
+        // 这些网卡的链路速率（如 Hyper-V 的 10Gbps）与真实流量无关，若计入分母会让
+        // 把手上的网速条被压成几个像素，看起来“一直不动”。
+        private static bool IsVirtualNic(NetworkInterface ni)
         {
-            string n = name.ToLowerInvariant();
-            return n.Contains("loopback") || n.Contains("isatap") || n.Contains("teredo")
-                || n.Contains("vethernet") || n.Contains("hyper-v") || n.Contains("virtual");
+            if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                return true;
+
+            string n = (ni.Name ?? "").ToLowerInvariant();
+            string d = (ni.Description ?? "").ToLowerInvariant();
+            string both = n + " " + d;
+
+            string[] virtualKeys = new string[]
+            {
+                "loopback", "isatap", "teredo", "vethernet", "hyper-v", "virtual",
+                "vmware", "virtualbox", "vbox", "tap-windows", "tap adapter", "tun",
+                "wsl", "docker", "npcap", "loopback adapter", "bluetooth",
+                "vpn", "wireguard", "openvpn", "zerotier", "tailscale", "hamachi"
+            };
+            foreach (string k in virtualKeys)
+                if (both.Contains(k)) return true;
+
+            // 名称形如“vEthernet (WSL …)”的 Hyper-V 虚拟交换机
+            if (n.StartsWith("vethernet")) return true;
+            return false;
         }
 
         private void RefreshNetInstances()
         {
             // 网络流量改为基于 NetworkInterface 累计字节统计，无需维护 PerformanceCounter 实例。
+            // 同时清理已消失网卡的差值缓存，避免字典无限增长。
+            try
+            {
+                List<string> alive = new List<string>();
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                    if (ni.OperationalStatus == OperationalStatus.Up) alive.Add(ni.Id);
+                List<string> stale = new List<string>();
+                foreach (string k in _netPrev.Keys)
+                    if (!alive.Contains(k)) stale.Add(k);
+                foreach (string k in stale) _netPrev.Remove(k);
+            }
+            catch (Exception ex) { AppLog.Warn("net-instances", ex); }
         }
 
         private void UpdateNet(SysInfoSnapshot s)
         {
             try
             {
-                ulong recv = 0, sent = 0;
-                long linkBits = 0;
+                ulong recv = 0, sent = 0;          // 物理网卡合计
+                ulong allRecv = 0, allSent = 0;    // 全部网卡合计（只有虚拟网卡时的兜底）
+                long maxLinkBits = 0;
+                double maxDown = 0, maxUp = 0;
+                bool anyPhysical = false;
+                DateTime now = DateTime.UtcNow;
+
                 foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                    ulong r, t;
                     try
                     {
                         var st = ni.GetIPStatistics();
-                        recv += (ulong)st.BytesReceived;
-                        sent += (ulong)st.BytesSent;
-                        linkBits += ni.Speed;   // 累加链路速率（bit/s），用于把手按利用率显示
+                        r = (ulong)st.BytesReceived;
+                        t = (ulong)st.BytesSent;
                     }
-                    catch { }
+                    catch { continue; }
+
+                    allRecv += r;
+                    allSent += t;
+
+                    if (IsVirtualNic(ni)) continue;   // 虚拟网卡既不计流量也不计链路速率
+                    anyPhysical = true;
+                    recv += r;
+                    sent += t;
+
+                    long speed = ni.Speed;            // bit/s
+                    if (speed > maxLinkBits) maxLinkBits = speed;
+
+                    string key = ni.Id;
+                    NetPrev prev = null;
+                    _netPrev.TryGetValue(key, out prev);
+                    if (prev == null)
+                    {
+                        _netPrev[key] = new NetPrev { Down = r, Up = t, Time = now };
+                        continue;
+                    }
+
+                    double sec = (now - prev.Time).TotalSeconds;
+                    if (sec > 0.05 && speed > 0)
+                    {
+                        double d = (r >= prev.Down) ? (r - prev.Down) / sec : 0;   // 字节/秒
+                        double u = (t >= prev.Up) ? (t - prev.Up) / sec : 0;
+                        double dr = d * 8.0 / speed;      // 该网卡接收链路利用率
+                        double ur = u * 8.0 / speed;
+                        if (dr > maxDown) maxDown = dr;
+                        if (ur > maxUp) maxUp = ur;
+                    }
+                    prev.Down = r;
+                    prev.Up = t;
+                    prev.Time = now;
                 }
-                s.NetLinkBits = linkBits;
+
+                // 机器上没有任何物理网卡在联网（例如只有 WSL / VPN 虚拟网卡）时，
+                // 退回“全部网卡合计”，至少还能显示总量，不至于全为 0
+                if (!anyPhysical) { recv = allRecv; sent = allSent; }
+
+                s.NetLinkBits = maxLinkBits;
+                s.NetDownRatio = (maxDown > 1) ? 1 : maxDown;
+                s.NetUpRatio = (maxUp > 1) ? 1 : maxUp;
 
                 if (_netPrevTime != DateTime.MinValue)
                 {
-                    double sec = (DateTime.UtcNow - _netPrevTime).TotalSeconds;
+                    double sec = (now - _netPrevTime).TotalSeconds;
                     if (sec > 0.05)
                     {
                         double d = (recv - _netPrevDown) / sec;
@@ -288,16 +492,16 @@ namespace SysInfoDash
                         s.NetUpBps = u;
                     }
                 }
-                _netPrevTime = DateTime.UtcNow;
+                _netPrevTime = now;
                 _netPrevDown = recv;
                 _netPrevUp = sent;
 
-                _peakDown = Math.Max(s.NetDownBps, _peakDown * 0.93);
-                _peakUp = Math.Max(s.NetUpBps, _peakUp * 0.93);
+                _peakDown = Math.Max(s.NetDownBps, _peakDown * PeakDecayPerTick);
+                _peakUp = Math.Max(s.NetUpBps, _peakUp * PeakDecayPerTick);
                 s.NetDownPeak = _peakDown;
                 s.NetUpPeak = _peakUp;
             }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("net-update", ex); }
         }
 
         // ---------------- 磁盘 ----------------
@@ -349,7 +553,7 @@ namespace SysInfoDash
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("disk-instances", ex); }
         }
 
         private void UpdateDisk(SysInfoSnapshot s)
@@ -368,7 +572,7 @@ namespace SysInfoDash
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("disk-drives", ex); }
 
             double rd = 0, wr = 0;
             foreach (KeyValuePair<string, PerformanceCounter> kv in _diskRead)
@@ -438,28 +642,122 @@ namespace SysInfoDash
         {
             try
             {
-                string[] instances = new PerformanceCounterCategory("GPU Adapter Memory").GetInstanceNames();
-                if (instances.Length == 0) return;
+                string[] all = new PerformanceCounterCategory("GPU Adapter Memory").GetInstanceNames();
+                if (all.Length == 0) return;
 
-                SyncCounterDict(_gpuDedUsed, instances, "Dedicated Usage");
-                SyncCounterDict(_gpuShUsed, instances, "Shared Usage");
+                // 这个分类里既有“适配器级”实例（luid_..._phys_0），也有“进程级”实例（pid_...）。
+                // 全部相加会把同一块显存重复计入若干次；这里只用适配器级，并按 luid 分组求和
+                // （同一 luid 的多个 phys 段相加），多 GPU 再取最大值——正好对应“最占显存的那块卡”。
+                List<string> use = new List<string>();
+                foreach (string inst in all)
+                    if (inst.IndexOf("pid_", StringComparison.Ordinal) != 0) use.Add(inst);
+                if (use.Count == 0) use.AddRange(all);
 
-                ulong du = 0, su = 0;
-                foreach (KeyValuePair<string, PerformanceCounter> kv in _gpuDedUsed)
-                { try { du += (ulong)Math.Max(0, kv.Value.NextValue()); } catch { } }
-                foreach (KeyValuePair<string, PerformanceCounter> kv in _gpuShUsed)
-                { try { su += (ulong)Math.Max(0, kv.Value.NextValue()); } catch { } }
+                SyncCounterDict(_gpuDedUsed, use.ToArray(), "Dedicated Usage");
+                SyncCounterDict(_gpuShUsed, use.ToArray(), "Shared Usage");
 
-                s.GpuDedUsedMB = du / (1024UL * 1024UL);
-                s.GpuSharedUsedMB = su / (1024UL * 1024UL);
+                ulong du = GroupedUsageBytes(_gpuDedUsed);
+                ulong su = GroupedUsageBytes(_gpuShUsed);
+
+                _gpuDedUsedMB = du / (1024UL * 1024UL);
+                _gpuSharedUsedMB = su / (1024UL * 1024UL);
+                s.GpuDedUsedMB = _gpuDedUsedMB;
+                s.GpuSharedUsedMB = _gpuSharedUsedMB;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("gpu-adapter-memory", ex);
+            }
         }
 
-        // ---------------- 显存容量（一次性获取） ----------------
+        /// <summary>按 luid 分组求和后取最大值（每个计数器只取一次 NextValue）。</summary>
+        private static ulong GroupedUsageBytes(Dictionary<string, PerformanceCounter> counters)
+        {
+            double best = 0;
+            foreach (var g in counters.GroupBy(kv => ExtractLuid(kv.Key)))
+            {
+                double sum = 0;
+                foreach (KeyValuePair<string, PerformanceCounter> kv in g)
+                {
+                    try
+                    {
+                        double v = kv.Value.NextValue();
+                        if (v > 0) sum += v;
+                    }
+                    catch { }
+                }
+                if (sum > best) best = sum;
+            }
+            return (ulong)best;
+        }
+
+        // ---------------- 显存容量（一次性获取，带缓存） ----------------
+
+        /// <summary>
+        /// 显卡指纹：注册表里每块卡的 DeviceDesc 排序拼接。换卡 / 换驱动后字符串会变，
+        /// 缓存随之失效；读取只花几毫秒，适合每次启动都算。
+        /// </summary>
+        private static string BuildGpuKey()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                using (RegistryKey baseKey = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (baseKey != null)
+                    {
+                        List<string> descs = new List<string>();
+                        foreach (string sub in baseKey.GetSubKeyNames())
+                        {
+                            if (!Regex.IsMatch(sub, @"^\d{4}$")) continue;
+                            using (RegistryKey k = baseKey.OpenSubKey(sub))
+                            {
+                                if (k == null) continue;
+                                // 不同驱动写的位置不一样：微软/AMD 常在 DeviceDesc，
+                                // Intel 只在 DriverDesc，一些老驱动只有 AdapterString。
+                                // 三个都试，保证“指纹”在换卡/换驱动时一定变。
+                                string desc = ReadStringValue(k, "DeviceDesc");
+                                if (desc == "") desc = ReadStringValue(k, "DriverDesc");
+                                if (desc == "") desc = ReadStringValue(k, "HardwareInformation.AdapterString");
+                                if (desc == "") desc = ReadStringValue(k, "MatchingDeviceId");
+                                if (desc != "") descs.Add(desc);
+                            }
+                        }
+                        descs.Sort(StringComparer.Ordinal);
+                        foreach (string d in descs) sb.Append(d).Append('|');
+                    }
+                }
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        private static string ReadStringValue(RegistryKey k, string name)
+        {
+            try
+            {
+                object v = k.GetValue(name);
+                return (v == null) ? "" : v.ToString().Trim();
+            }
+            catch { return ""; }
+        }
 
         private void QueryGpuCapacityOnce()
         {
+            string key = BuildGpuKey();
+            AppLog.Info("gpu-capacity: start, keyLen=" + (key == null ? -1 : key.Length));
+
+            // 0) 命中缓存：直接跳过注册表/WMI/dxdiag 全部流程（启动提速的关键）
+            ulong cachedDed, cachedShared;
+            if (GpuCapacityCache.TryGet(key, out cachedDed, out cachedShared))
+            {
+                if (cachedDed > 0) _gpuDedTotalMB = cachedDed;
+                if (cachedShared > 0) _gpuSharedTotalMB = cachedShared;
+                AppLog.Info("gpu-capacity: cache hit ded=" + cachedDed + "MB shared=" + cachedShared + "MB");
+                return;
+            }
+
             try
             {
                 // 1) 独显驱动注册表（NVIDIA/AMD 写 qwMemorySize）
@@ -487,7 +785,7 @@ namespace SysInfoDash
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex) { AppLog.Warn("gpu-capacity-registry", ex); }
 
                 // 2) WMI AdapterRAM（核显固定配额等，立即生效）
                 if (_gpuDedTotalMB == 0)
@@ -513,47 +811,75 @@ namespace SysInfoDash
                             }
                         }
                     }
-                    catch { }
+                    catch (Exception ex) { AppLog.Warn("gpu-capacity-wmi", ex); }
                 }
 
-                // 3) 共享总量兜底：物理内存的一半（核显典型共享上限，估算值，立即生效）
+                // 3) 共享总量兜底：物理内存的一半（核显典型共享上限，是估算值）
+                bool sharedEstimated = false;
                 if (_gpuSharedTotalMB == 0)
                 {
                     NativeMethods.MEMORYSTATUSEX m = new NativeMethods.MEMORYSTATUSEX();
                     m.dwLength = (uint)Marshal.SizeOf(typeof(NativeMethods.MEMORYSTATUSEX));
                     if (NativeMethods.GlobalMemoryStatusEx(ref m))
-                        _gpuSharedTotalMB = (m.ullTotalPhys / (1024UL * 1024UL)) / 2UL;
-                }
-
-                // 4) dxdiag 精确解析（专用/共享总量，权威值，覆盖上面结果）
-                try
-                {
-                    string dxPath = Path.Combine(Path.GetTempPath(), "sysinfodash_dxdiag.txt");
-                    try { File.Delete(dxPath); } catch { }
-
-                    Process p = new Process();
-                    p.StartInfo.FileName = "dxdiag.exe";
-                    p.StartInfo.Arguments = "/t \"" + dxPath + "\"";
-                    p.StartInfo.CreateNoWindow = true;
-                    p.StartInfo.UseShellExecute = false;
-                    p.Start();
-                    if (!p.WaitForExit(30000)) { try { p.Kill(); } catch { } }
-
-                    if (File.Exists(dxPath))
                     {
-                        string text = File.ReadAllText(dxPath);
-                        ulong ded = ParseMemoryLine(text,
-                            new string[] { "Dedicated Memory", "专用内存" });
-                        ulong shd = ParseMemoryLine(text,
-                            new string[] { "Shared Memory", "共享内存" });
-                        if (ded > 0) _gpuDedTotalMB = ded;
-                        if (shd > 0) _gpuSharedTotalMB = shd;
-                        try { File.Delete(dxPath); } catch { }
+                        _gpuSharedTotalMB = (m.ullTotalPhys / (1024UL * 1024UL)) / 2UL;
+                        sharedEstimated = true;
                     }
                 }
-                catch { }
+
+                // 4) dxdiag 精确解析（专用/共享总量，权威值）—— 只有前面没拿到准确值时才跑，
+                //    它是独立进程且最长等 30s，绝不能每次启动都执行。
+                if (_gpuDedTotalMB == 0 || sharedEstimated)
+                {
+                    ulong ded = 0, shd = 0;
+                    if (TryDxdiag(out ded, out shd))
+                    {
+                        if (ded > 0) _gpuDedTotalMB = ded;
+                        if (shd > 0) _gpuSharedTotalMB = shd;
+                    }
+                }
+
+                // 5) 写回缓存，下一次启动直接秒过
+                GpuCapacityCache.Store(key, _gpuDedTotalMB, _gpuSharedTotalMB);
+                AppLog.Info("gpu-capacity: done ded=" + _gpuDedTotalMB + "MB shared=" + _gpuSharedTotalMB + "MB");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("gpu-capacity", ex);
+            }
+        }
+
+        /// <summary>跑一次 dxdiag 拿专用/共享显存（慢，单独进程，失败返回 false）。</summary>
+        private static bool TryDxdiag(out ulong ded, out ulong shd)
+        {
+            ded = 0;
+            shd = 0;
+            string dxPath = Path.Combine(Path.GetTempPath(), "sysinfodash_dxdiag.txt");
+            try
+            {
+                try { File.Delete(dxPath); } catch { }
+
+                Process p = new Process();
+                p.StartInfo.FileName = "dxdiag.exe";
+                p.StartInfo.Arguments = "/t \"" + dxPath + "\"";
+                p.StartInfo.CreateNoWindow = true;
+                p.StartInfo.UseShellExecute = false;
+                p.Start();
+                if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } }
+
+                if (!File.Exists(dxPath)) return false;
+
+                string text = File.ReadAllText(dxPath);
+                ded = ParseMemoryLine(text, new string[] { "Dedicated Memory", "专用内存" });
+                shd = ParseMemoryLine(text, new string[] { "Shared Memory", "共享内存" });
+                try { File.Delete(dxPath); } catch { }
+                return ded > 0 || shd > 0;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("gpu-capacity-dxdiag", ex);
+                return false;
+            }
         }
 
         private static ulong ParseMemoryLine(string text, string[] keys)
@@ -620,6 +946,7 @@ namespace SysInfoDash
                 s.GpuUsage = usage;
                 s.GpuDedUsedMB = (ulong)memUsed;
                 s.GpuDedTotalMB = (ulong)memTotal;
+                _gpuDedUsedMB = s.GpuDedUsedMB;   // 同步缓存，供每秒快照填充
                 s.GpuTemp = temp;
                 return true;
             }
@@ -638,12 +965,23 @@ namespace SysInfoDash
         {
             try
             {
-                string[] instances = new PerformanceCounterCategory("GPU Engine").GetInstanceNames();
+                string[] all = new PerformanceCounterCategory("GPU Engine").GetInstanceNames();
+
+                // 只订阅“适配器级”实例（不带 pid_ 前缀、按 luid 分组）。
+                // pid_* 是“每个进程 × 每个引擎”一条，动辄上百条，建 Counter 和 NextValue
+                // 的开销全花在最终不会用到的数据上。这里先筛出真正需要的实例再建。
+                HashSet<string> wanted = new HashSet<string>();
+                foreach (string inst in all)
+                {
+                    if (inst.IndexOf("pid_", StringComparison.Ordinal) == 0) continue;
+                    if (inst.IndexOf("luid_", StringComparison.Ordinal) < 0) continue;
+                    wanted.Add(inst);
+                }
 
                 List<string> stale = new List<string>();
                 foreach (string k in _gpuEng.Keys)
                 {
-                    if (Array.IndexOf(instances, k) < 0)
+                    if (!wanted.Contains(k))
                     {
                         try { _gpuEng[k].Dispose(); } catch { }
                         stale.Add(k);
@@ -651,26 +989,21 @@ namespace SysInfoDash
                 }
                 foreach (string k in stale) _gpuEng.Remove(k);
 
-                foreach (string inst in instances)
+                foreach (string inst in wanted)
                 {
-                    if (!_gpuEng.ContainsKey(inst))
+                    if (_gpuEng.ContainsKey(inst)) continue;
+                    try
                     {
-                        try
-                        {
-                            PerformanceCounter pc = new PerformanceCounter("GPU Engine", "Utilization Percentage", inst);
-                            pc.NextValue();
-                            _gpuEng[inst] = pc;
-                        }
-                        catch { }
+                        PerformanceCounter pc = new PerformanceCounter("GPU Engine", "Utilization Percentage", inst);
+                        pc.NextValue();
+                        _gpuEng[inst] = pc;
                     }
+                    catch (Exception ex) { AppLog.Warn("gpu-engine-counter", ex); }
                 }
 
-                // 只统计不带 pid_ 前缀的实例（按 luid 分组的引擎汇总），
-                // 每组取引擎利用率最大值，多 GPU 再取最大值，作为 GPU 整体利用率近似。
-                var groups = instances
-                    .Where(n => n.IndexOf("pid_", StringComparison.Ordinal) != 0
-                             && n.IndexOf("luid_", StringComparison.Ordinal) >= 0)
-                    .GroupBy(n => ExtractLuid(n));
+                // 按 luid 分组，每组取引擎利用率最大值，多 GPU 再取最大值，作为 GPU 整体利用率近似。
+                IEnumerable<string> use = wanted;
+                var groups = use.GroupBy(n => ExtractLuid(n));
 
                 double best = 0;
                 foreach (var g in groups)
@@ -691,74 +1024,248 @@ namespace SysInfoDash
                 if (best > 100) best = 100;
                 return (float)best;
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                AppLog.Warn("gpu-engine", ex);
+                return null;
+            }
         }
 
         // ---------------- CPU 温度 ----------------
 
-        private static float? QueryTempWmi()
-        {
-            try
-            {
-                // 方式1：Win10+ 热区性能计数器（单位 0.1°C）
-                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    "SELECT Temperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation"))
-                {
-                    float best = 0f;
-                    bool any = false;
-                    foreach (ManagementObject o in searcher.Get())
-                    {
-                        try
-                        {
-                            object v = o["Temperature"];
-                            if (v != null)
-                            {
-                                float t = Convert.ToSingle(v) / 10f;
-                                if (t > 150f) t -= 273.15f;   // 部分主板返回开尔文×10，校正为摄氏度
-                                if (t > best) best = t;
-                                any = true;
-                            }
-                        }
-                        catch { }
-                    }
-                    if (any && best > 0f) return best;
-                }
-            }
-            catch { }
-
-            try
-            {
-                // 方式2：ACPI 热区（单位 0.1K）
-                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"))
-                {
-                    float best = 0f;
-                    bool any = false;
-                    foreach (ManagementObject o in searcher.Get())
-                    {
-                        try
-                        {
-                            object v = o["CurrentTemperature"];
-                            if (v != null)
-                            {
-                                float t = Convert.ToSingle(v) / 10f - 273.15f;
-                                if (t > best) best = t;
-                                any = true;
-                            }
-                        }
-                        catch { }
-                    }
-                    if (any && best > 0f) return best;
-                }
-            }
-            catch { }
-
-            return null;
-        }
 
         private void UpdateTemp(SysInfoSnapshot s)
         {
-            s.CpuTemp = QueryTempWmi();
+            // 直接通过 LibreHardwareMonitor 的库读 MSR / EC（需管理员权限），拿到 CPU 封装/核心真实温度；
+            // 拿不到时宁可留空，也不显示 ACPI 热区的固件僵值（多数主板上该值恒定，不随负载变化）。
+            float libCpu = 0f;
+            float libGpu = 0f;
+            ReadHardwareTemps(out libCpu, out libGpu);
+
+            if (libCpu > 0f) s.CpuTemp = libCpu;
+            else s.CpuTemp = null;
+
+            // 非 NVIDIA 显卡（AMD/Intel）没有 nvidia-smi 数据来源，由传感器库补上
+            if (libGpu > 0f && !s.GpuTemp.HasValue) s.GpuTemp = libGpu;
+        }
+
+        // ---------------- 真实硬件传感器（LibreHardwareMonitor 库） ----------------
+
+        private static object _hardware;
+        private static Type _computerType;
+        private static bool _hardwareOpened;
+        private static bool _hardwareFailed;
+
+        private const string SensorLibName = "LibreHardwareMonitorLib.dll";
+
+        /// <summary>传感器库是否随程序放在同目录（缺失时程序照常运行，温度显示 N/A）。</summary>
+        public static bool SensorLibraryPresent()
+        {
+            try
+            {
+                return File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SensorLibName));
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 首次调用时用反射加载传感器库并打开后端（加载内核驱动读 MSR/EC）；失败后不再重试。
+        /// 用反射而不是编译期引用，是为了让缺失库文件时程序仍能正常启动。
+        /// </summary>
+        private static bool EnsureHardware()
+        {
+            if (_hardwareOpened) return true;
+            if (_hardwareFailed) return false;
+            try
+            {
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SensorLibName);
+                if (!File.Exists(path)) { _hardwareFailed = true; return false; }
+
+                Type t = Assembly.LoadFrom(path).GetType("LibreHardwareMonitor.Hardware.Computer", true);
+                object c = Activator.CreateInstance(t);
+                SetBoolProperty(t, c, "IsCpuEnabled", true);
+                SetBoolProperty(t, c, "IsGpuEnabled", true);
+                SetBoolProperty(t, c, "IsMotherboardEnabled", true);
+                MethodInfo open = t.GetMethod("Open", Type.EmptyTypes);
+                if (open == null) { _hardwareFailed = true; return false; }
+                open.Invoke(c, null);
+
+                _hardware = c;
+                _computerType = t;
+                _hardwareOpened = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _hardwareFailed = true;
+                AppLog.Warn("sensor-open", ex);   // 打不开驱动时留证据，便于判断“温度为什么是 N/A”
+                return false;
+            }
+        }
+
+        private static void SetBoolProperty(Type t, object o, string name, bool value)
+        {
+            try
+            {
+                PropertyInfo p = t.GetProperty(name);
+                if (p != null && p.CanWrite) p.SetValue(o, value, null);
+            }
+            catch { }
+        }
+
+        private static void InvokeNoArg(object o, string method)
+        {
+            try
+            {
+                MethodInfo m = o.GetType().GetMethod(method, Type.EmptyTypes);
+                if (m != null) m.Invoke(o, null);
+            }
+            catch { }
+        }
+
+        private static IEnumerable GetList(object o, string property)
+        {
+            try
+            {
+                PropertyInfo p = o.GetType().GetProperty(property);
+                if (p == null) return null;
+                object v = p.GetValue(o, null);
+                return v as IEnumerable;
+            }
+            catch { return null; }
+        }
+
+        private static string GetText(object o, string property)
+        {
+            try
+            {
+                PropertyInfo p = o.GetType().GetProperty(property);
+                if (p == null) return "";
+                object v = p.GetValue(o, null);
+                return v == null ? "" : v.ToString();
+            }
+            catch { return ""; }
+        }
+
+        private static float GetNumber(object o)
+        {
+            try
+            {
+                PropertyInfo p = o.GetType().GetProperty("Value");
+                if (p == null) return 0f;
+                object v = p.GetValue(o, null);
+                if (v == null) return 0f;
+                return Convert.ToSingle(v);
+            }
+            catch { return 0f; }
+        }
+
+        private static void RefreshHardware()
+        {
+            if (!EnsureHardware()) return;
+            try
+            {
+                IEnumerable hws = GetList(_hardware, "Hardware");
+                if (hws == null) return;
+                foreach (object h in hws)
+                {
+                    InvokeNoArg(h, "Update");
+                    IEnumerable subs = GetList(h, "SubHardware");
+                    if (subs == null) continue;
+                    foreach (object sub in subs) InvokeNoArg(sub, "Update");
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 取真实温度：CPU 优先 CPU Package（Intel/AMD 封装温度），其次 Core Max / Core Average，
+        /// 最后用主板 Super I/O 报的 CPU Core（插座附近）；GPU 取 GPU Core。
+        /// </summary>
+        private static void ReadHardwareTemps(out float cpu, out float gpu)
+        {
+            cpu = 0f;
+            gpu = 0f;
+            if (!EnsureHardware()) return;
+            RefreshHardware();
+
+            float package = 0f;
+            float coreMax = 0f;
+            float coreAvg = 0f;
+            float anyCore = 0f;
+            float socket = 0f;
+            float gpuCore = 0f;
+
+            IEnumerable hws = GetList(_hardware, "Hardware");
+            if (hws == null) return;
+
+            foreach (object h in hws)
+            {
+                string kind = GetText(h, "HardwareType");
+
+                if (kind == "Cpu")
+                {
+                    IEnumerable sensors = GetList(h, "Sensors");
+                    if (sensors != null)
+                    {
+                        foreach (object s in sensors)
+                        {
+                            if (GetText(s, "SensorType") != "Temperature") continue;
+                            float v = GetNumber(s);
+                            if (v <= 0f || v >= 150f) continue;
+                            string n = GetText(s, "Name");
+                            if (n == "CPU Package" || n == "CPU (Tctl/Tdie)" || n == "Core (Tctl/Tdie)")
+                            {
+                                if (v > package) package = v;
+                            }
+                            else if (n == "Core Max") { if (v > coreMax) coreMax = v; }
+                            else if (n == "Core Average") { if (v > coreAvg) coreAvg = v; }
+                            if (v > anyCore) anyCore = v;
+                        }
+                    }
+                }
+                else if (kind == "GpuNvidia" || kind == "GpuAmd" || kind == "GpuIntel")
+                {
+                    IEnumerable sensors = GetList(h, "Sensors");
+                    if (sensors != null)
+                    {
+                        foreach (object s in sensors)
+                        {
+                            if (GetText(s, "SensorType") != "Temperature") continue;
+                            if (GetText(s, "Name") != "GPU Core") continue;
+                            float v = GetNumber(s);
+                            if (v > 0f && v < 150f && v > gpuCore) gpuCore = v;
+                        }
+                    }
+                }
+
+                // CPU 本体读不到时才用主板 Super I/O（Nuvoton 等）报的 CPU Core
+                if (package <= 0f && coreMax <= 0f && anyCore <= 0f)
+                {
+                    IEnumerable subs = GetList(h, "SubHardware");
+                    if (subs == null) continue;
+                    foreach (object sub in subs)
+                    {
+                        IEnumerable sensors = GetList(sub, "Sensors");
+                        if (sensors == null) continue;
+                        foreach (object s in sensors)
+                        {
+                            if (GetText(s, "SensorType") != "Temperature") continue;
+                            if (GetText(s, "Name") != "CPU Core") continue;
+                            float v = GetNumber(s);
+                            if (v > 0f && v < 150f && v > socket) socket = v;
+                        }
+                    }
+                }
+            }
+
+            if (package > 0f) cpu = package;
+            else if (coreMax > 0f) cpu = coreMax;
+            else if (coreAvg > 0f) cpu = coreAvg;
+            else if (anyCore > 0f) cpu = anyCore;
+            else if (socket > 0f) cpu = socket;
+
+            if (gpuCore > 0f) gpu = gpuCore;
         }
 
         // ---------------- 资源释放 ----------------
@@ -767,6 +1274,8 @@ namespace SysInfoDash
         {
             _stop = true;
             try { if (_worker != null) _worker.Join(2000); } catch { }
+
+            try { if (_hardware != null) InvokeNoArg(_hardware, "Close"); } catch { }
 
             SafeDispose(_cpuPerf);
             SafeDispose(_cpuFreqPct);

@@ -10,7 +10,14 @@
   </trustInfo>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <!--
+        true/pm = 每显示器 DPI 感知。多显示器不同缩放时，窗口由系统按目标屏幕 DPI 重新
+        排版，而不是把位图整体拉伸（拉伸会让自绘的细条和文字发虚）。
+        下面的 PerMonitorV2 是 Win10 1703+ 的进一步细化：非客户区也按屏缩放。
+        老系统不认这两个节点时会退回 true/pm，程序内还有 WM_DPICHANGED 兜底重算。
+      -->
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">

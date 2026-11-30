@@ -3,12 +3,34 @@ using System.Runtime.InteropServices;
 
 namespace SysInfoDash
 {
-    /// <summary>底层 Win32 调用集合（高 DPI、物理内存查询）。</summary>
+    /// <summary>底层 Win32 调用集合（高 DPI、物理内存查询、单实例激活）。</summary>
     internal static class NativeMethods
     {
         // ---------- 高 DPI ----------
         [DllImport("user32.dll")]
         internal static extern bool SetProcessDPIAware();
+
+        // Per-Monitor V2（Win10 1703+）；老系统上调用失败不影响程序（回退为系统级 DPI 感知）
+        [DllImport("user32.dll")]
+        internal static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        internal static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_V2 = new IntPtr(-4);
+
+        [DllImport("user32.dll")]
+        internal static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        internal static extern int GetWindowThreadProcessId(IntPtr hWnd, out int processId);
+
+        // ---------- 单实例激活（第二个进程通知已运行的窗口） ----------
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll")]
+        internal static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         // ---------- 物理内存 (GlobalMemoryStatusEx) ----------
         [StructLayout(LayoutKind.Sequential)]
@@ -27,5 +49,24 @@ namespace SysInfoDash
 
         [DllImport("kernel32.dll", SetLastError = true)]
         internal static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        // ---------- 系统 CPU 时间 (GetSystemTimes) ----------
+        // 用来自己差分算 CPU 利用率：比性能计数器稳定得多，而且没有 PDH 首次初始化
+        // 动辄几百毫秒到几秒的代价（实测该计数器还会偶发返回精确的 0）。
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct FILETIME
+        {
+            public uint LowDateTime;
+            public uint HighDateTime;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool GetSystemTimes(out FILETIME idleTime, out FILETIME kernelTime, out FILETIME userTime);
+
+        /// <summary>FILETIME 是 100ns 单位的 64 位值，高低位拼起来用。</summary>
+        internal static ulong ToUInt64(FILETIME t)
+        {
+            return ((ulong)t.HighDateTime << 32) | t.LowDateTime;
+        }
     }
 }

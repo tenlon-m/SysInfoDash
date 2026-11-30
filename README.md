@@ -1,10 +1,10 @@
 # SysInfoDash — 轻量实时系统信息桌面小窗
 
-Windows 桌面悬浮窗系统监控工具（C# WinForms，单文件 exe，**无第三方依赖**）。窗口仅约 268px 宽，常驻内存约 60MB，可吸附到屏幕边缘、可贴边隐藏成把手、可置顶 / 半透明 / 鼠标穿透，是理想的“桌面挂件”。
+Windows 桌面悬浮窗系统监控工具（C# WinForms，主程序单文件 exe；温度传感器使用同目录的 LibreHardwareMonitor 运行库）。窗口仅约 268px 宽（字号 8 时 238px），常驻内存约 120MB（工作集，其中绝大部分是 .NET / WinForms 运行库与性能计数器），**从进程启动到窗口出现约 0.10 秒**，可吸附到屏幕边缘、可贴边隐藏成把手、可置顶 / 半透明 / 鼠标穿透，是理想的“桌面挂件”。
 
 ## 功能一览
 
-- **CPU**：利用率、当前频率、温度（依赖硬件传感器，部分平台显示 `N/A`）
+- **CPU**：利用率、当前频率、温度（经内置 LibreHardwareMonitor 库直读 MSR/EC，真实封装温度；需管理员权限，读不到时显示 `N/A`）
 - **内存**：使用量 / 总量
 - **GPU / 显存**：GPU 利用率（核显与独显均支持）；专用显存与共享显存（当前 / 总量）
 - **网络**：实时上传 / 下载速率，支持 `Mbps / MBps / GBps` 单位，条状图随流量实时伸缩（低速自动切换 `Kb/s` 显示）
@@ -12,14 +12,18 @@ Windows 桌面悬浮窗系统监控工具（C# WinForms，单文件 exe，**无�
 - **显示模式**：每个项目可独立切换「数字 / 条形 / 数字+条形」
 - **显示项目开关**：右键菜单勾选显示项，窗口自动伸缩高度
 - **主题**：深色 / 浅色
-- **贴边吸附 + 把手**：拖到屏幕边缘吸附成细把手；把手上可显示你指定的**最多 2 个指标**（CPU / 内存 / GPU / 显存 / 下载 / 上传）的动态条，从中间向两端延伸
+- **贴边吸附 + 把手**：拖到屏幕边缘吸附成细把手；把手上可显示你指定的**最多 2 个指标**（CPU / 内存 / GPU / 显存 / 下载 / 上传）的动态条，从中间向两端延伸（每项一条独立底轨，数值低也看得见）
 - **置顶显示**：可开关窗口是否总在最前
 - **透明度**：`100% / 80% / 60% / 40% / 20%` 五档
 - **鼠标穿透**：开启后窗口照常显示，但点击穿透到下层窗口（桌面挂件模式）
 - **字号**：`6 ~ 12` 七档，窗口整体随字号缩放
 - **托盘**：关闭窗口仅最小化到托盘；托盘图标右键可恢复 / 退出；**悬浮托盘图标显示实时系统信息摘要**
-- **开机自启**：写 `HKCU\Run`；可选「开机启动后隐藏到托盘」
-- 单实例运行、全局异常日志（`%APPDATA%\SysInfoDash\error.log`）
+- **僵尸进程清理 / 模型占用**：右键菜单「清理僵尸进程 / 模型占用」打开独立窗口，分两个页签。
+  - **进程页**：新增「类型」列（`显存` / `内存` / `显存+内存`），顶部「只看：全部类型 / 有显存占用 / 仅内存占用」可按类型过滤；按「无响应 / 显存占用高 / 高内存空转」列出候选并说明扫描总数；默认只勾选真正无响应的进程，其余需人工判断；可勾「显示全部进程」查看全部（含系统进程，不可结束）；切换勾选与过滤**不重新扫描**。结束前二次确认，永不自动清理。
+  - **模型占用页**：直接读 `ollama` 的 `/api/ps`，列出仍加载在内存 / 显存里的模型（参数、量化、占用 MB、其中显存 MB、到期状态），可勾选后「卸载选中模型」——通过 `POST /api/generate {keep_alive:0}` 让服务端自己释放权重，**不结束进程**，下次提问自动重载（首次响应慢几秒）。ollama / llama-server 等模型服务进程在进程页统一标为「本地模型服务（去模型页卸载，勿结束）」且不可结束。
+- **开机自启**：以管理员权限登记为「登录时 + 最高权限」计划任务 `SysInfoDash-AutoStart`（开机不弹 UAC）；可选「开机启动后隐藏到托盘」
+- **管理员权限**：启动时自动以管理员身份重启自身；UAC 取消即不启动（读 CPU 温度必须有内核驱动权限）
+- 单实例运行（再次启动会唤醒已有窗口）、诊断日志 `%APPDATA%\SysInfoDash\diagnose.log`、全局异常日志 `error.log`
 
 ## 下载
 
@@ -32,48 +36,57 @@ Windows 桌面悬浮窗系统监控工具（C# WinForms，单文件 exe，**无�
 |---|---|
 | `SysInfoDash.exe` | 最终可执行文件（由 `build.ps1` 编译生成，建议从 Releases 下载） |
 | `build.ps1` | 一键编译脚本 |
-| `src\Program.cs` | 入口：单实例互斥、DPI 感知、全局异常处理 |
-| `src\MainForm.cs` | 主窗口：自绘面板、贴边 / 把手、托盘、右键菜单、主题、置顶 / 透明 / 穿透 |
-| `src\SysInfo.cs` | 后台采集线程：CPU / 内存 / GPU / 显存 / 网络 / 磁盘全部指标 |
-| `src\Config.cs` | 配置持久化（JSON，写入 `%APPDATA%\SysInfoDash\config.json`） |
-| `src\NativeMethods.cs` | P/Invoke（DPI、内存等） |
-| `app.manifest` | dpiAware 清单（编译时嵌入 exe） |
+| `src\Program.cs` | 入口：单实例互斥与「唤醒已有窗口」、DPI 感知、启动打点、全局异常处理 |
+| `src\MainForm.cs` | 主窗口：自绘面板、贴边 / 把手、托盘、右键菜单（懒加载）、主题、置顶 / 透明 / 穿透 |
+| `src\SysInfo.cs` | 后台采集线程：CPU / 内存 / GPU / 显存 / 网络 / 磁盘全部指标，温度经内置 LibreHardwareMonitor 库读取 |
+| `src\Dock.cs` | 贴边状态机 `DockController`：吸附 / 展开 / 收起 / 拖动后判定 / 重启恢复 |
+| `src\HandleRenderer.cs` | 贴边把手绘制与指标取值（`DockMetrics`）+ 把手悬浮提示文字 |
+| `src\SysFormat.cs` | 数值格式化（网速自适应 `B/K/M/G`、内存 / 显存「已用 / 总量」） |
+| `src\GraphicsUtil.cs` | 圆角矩形等绘制工具 |
+| `src\Config.cs` | 配置持久化（JSON，写入 `%APPDATA%\SysInfoDash\config.json`，原子写） |
+| `src\JsonMini.cs` | 极简 JSON 读写（替掉 `System.Web.Extensions`，省一个程序集加载与反射开销） |
+| `src\OllamaClient.cs` | 极简 ollama 客户端：`/api/ps` 列出已加载模型、`/api/generate {keep_alive:0}` 卸载模型（不结束进程） |
+| `src\AppLog.cs` | 诊断日志（`%APPDATA%\SysInfoDash\diagnose.log`，同标签 60 秒限流，>512KB 轮转） |
+| `src\GpuCapacityCache.cs` | 显存容量缓存（按显卡指纹失效，避免每次启动跑 dxdiag） |
+| `src\NativeMethods.cs` | P/Invoke（DPI、内存、窗口消息等） |
+| `*.dll`（根目录） | LibreHardwareMonitor 库与其依赖，运行必需，随 exe 一起分发 |
+| `app.manifest` | dpiAware / PerMonitorV2 清单（编译时嵌入 exe） |
 | `icon.ico` | 程序图标 |
-| `tools\` | 开发辅助脚本（重新生成图标、抓图） |
+| `tools\` | 构建依赖与自检工具：`LibreHardwareMonitor\`（传感器库来源）、`make-icon.ps1`（重新生成 `icon.ico`）、`preview\`（离屏渲染回归）、`cfgtest\`（配置读写自检） |
 
 ## 构建
 
-环境要求：Windows 自带的 .NET Framework 4.x（含 C# 编译器 `csc.exe`），**无需安装任何 SDK / 依赖**。
+环境要求：Windows 自带的 .NET Framework 4.x（含 C# 编译器 `csc.exe`），**无需安装 SDK**；温度传感器需要 `tools\LibreHardwareMonitor\` 下的库文件（仓库内已随附）。
 
 ```powershell
 # 1. 若 SysInfoDash 正在运行，先退出
 Stop-Process -Name SysInfoDash -Force
 
-# 2. 一键编译（输出 SysInfoDash.exe，约 56KB）
+# 2. 一键编译（输出 SysInfoDash.exe，约 106KB）
 & "D:\MyApp\sysinfo\build.ps1"
 ```
 
-编译引用的全部程序集（System / System.Windows.Forms 等）均为系统自带，exe 可直接拷到其他 Windows 10 / 11 机器运行。
+编译引用的全部程序集（System / System.Windows.Forms / System.Management 等）均为系统自带，exe 可直接拷到其他 Windows 10 / 11 机器运行。注意：源码语法上限是 **C# 5**（系统自带 csc 不支持 `?.`、`$""`、表达式体等），新增代码请按老语法写。
 
 ## 使用
 
 - **拖动**：按住窗口任意位置拖动；拖近屏幕边缘（≤14px）自动吸附成把手
-- **吸附后显隐**：鼠标移开 → 把手收回；悬停把手 → 展开完整面板；移出 → 再次收回
+- **吸附后显隐**：鼠标移开 → 把手收回；**悬停把手 0.4 秒** → 展开完整面板（并弹出实时数值气泡）；移出 → 再次收回
 - **右键菜单**（窗口或托盘图标）：
   - 显示项目 / 各项目「数字 / 条形 / 数字+条形」
   - 单位：`Mbps / MBps / GBps`
   - 主题：深色 / 浅色
   - 字号：极小(6) ~ 超大(12)
-  - **把手显示**：勾选最多 2 个指标（CPU / 内存 / GPU / 显存 / 下载 / 上传），显示在贴边把手上
+  - **把手显示**：勾选最多 2 个指标（CPU / 内存 / GPU / 显存 / 下载 / 上传），显示在贴边把手上（勾第 3 个会被拒绝并提示）
   - 置顶显示、鼠标穿透、透明度（100% ~ 20%）
   - 开机自启、开机启动后隐藏到托盘
-  - 恢复窗口、退出
+  - 解除贴边、恢复窗口、退出
 - **鼠标穿透**：开启后窗口不再接收鼠标事件，移动 / 操作窗口请改用**托盘图标右键菜单**关闭穿透
 - **关闭按钮**：窗口「×」仅最小化到托盘；托盘「退出」才真正结束进程
 
 ## 配置
 
-配置文件：`%APPDATA%\SysInfoDash\config.json`（首次运行时自动创建）。字段说明：
+配置文件：`%APPDATA%\SysInfoDash\config.json`（首次运行时自动创建，写入采用「临时文件 + 替换」的原子写法）。字段说明：
 
 ```json
 {
@@ -86,6 +99,8 @@ Stop-Process -Name SysInfoDash -Force
   "ClickThrough": false,      // 鼠标穿透（桌面挂件模式）
   "FontSize": 9,              // 字号 6~12
   "DockMetrics": ["cpu", "netdown"],  // 贴边把手显示的指标（最多 2 个）
+  "DockEdgeName": "none",     // 贴边位置 none | left | right | top | bottom（重启后恢复）
+  "DockCollapsed": false,     // 上次退出时是否为“收起成把手”状态（重启后恢复）
   "PosX": -1, "PosY": -1,     // 窗口位置（物理像素，-1 表示居中）
   "Show": { "cpu": true, ... "diskio": true },   // 各项目显示开关
   "Mode": { "cpu": "both", ... }                 // number | bar | both
@@ -94,20 +109,71 @@ Stop-Process -Name SysInfoDash -Force
 
 ## 实现要点
 
-- **DPI 缩放**：窗口按物理像素布局（manifest dpiAware + AutoScaleMode.None）；自绘 Graphics 为 96dpi 逻辑坐标系，绘制前 `ScaleTransform(96/DpiX)` 映射，保证 125% / 150% 缩放下布局精确不裁剪。
-- **显存数据**（兼容核显 / 独显）：当前使用取 WDDM 性能计数器 `GPU Adapter Memory` 的 `Dedicated Usage / Shared Usage`；总量按注册表 `HardwareInformation.qwMemorySize` → WMI `AdapterRAM` → `dxdiag /t` 解析 → 估算逐级降级；GPU 利用率 NVIDIA 用 `nvidia-smi`，其他用 `GPU Engine` 计数器按 luid 分组取最大；GPU 温度仅 NVIDIA 独显有。
-- **CPU 温度**：WMI `Win32_PerfFormattedData_Counters_ThermalZoneInformation` → `MSAcpi_ThermalZoneTemperature` 两级降级；无传感器时显示 `N/A`。
-- **CPU 频率**：性能计数器 `Processor Information\% Processor Performance`（当前）/ `~MHz`（基准）。
+- **DPI 缩放**：进程声明 PerMonitorV2（manifest + 运行时 `SetProcessDpiAwarenessContext` 双重保险），窗口按物理像素布局（`AutoScaleMode.None`）；自绘 Graphics 为 96dpi 逻辑坐标系，绘制前 `ScaleTransform` 映射。字体用 **Pixel 单位**创建，避免高 DPI 下“点值 + 缩放”双重放大；收到 `WM_DPICHANGED` 时重算布局与贴边矩形。
+- **显存数据**（兼容核显 / 独显）：当前使用取 WDDM 性能计数器 `GPU Adapter Memory` 的 `Dedicated Usage / Shared Usage`；总量按注册表 `HardwareInformation.qwMemorySize` → WMI `AdapterRAM` → `dxdiag /t` 解析 → 估算逐级降级，结果按「显卡指纹」缓存到 `gpu-capacity.json`，指纹（`DeviceDesc` / `DriverDesc` / `AdapterString`）变了才重算；GPU 利用率 NVIDIA 用 `nvidia-smi`，其他用 `GPU Engine` 计数器按 luid 分组取最大；GPU 温度仅 NVIDIA 独显有。
+- **CPU 温度**：进程内直接调用 LibreHardwareMonitor 库（`Computer` 只开 CPU/GPU/主板），读 MSR/EC 得到真实封装温度，按 `CPU Package` → `Core Max` → `Core Average` → 主板 `CPU Core` 优先级取值；**不使用 WMI ACPI 热区**（多数主板上该值恒定，实测空闲 8% 与满载 80% 完全相同）。读不到时显示 `N/A`，绝不回退假值。需管理员权限。
+- **GPU 温度**：NVIDIA 走 `nvidia-smi`；其他显卡由 LHM 的 `GPU Core` 补充。
+- **CPU 利用率**：直接调 `GetSystemTimes` 取系统内核/用户/空闲时间，两次采样做差得到利用率（`忙碌 = (kernel + user) - idle`）。**不用性能计数器 `Processor\% Processor Time`**——本机实测该计数器会偶发返回精确的 `0`（真实占用 5%~8% 时也报 0），同时会虚高到 30% 以上；换成内核时间戳差分后，500ms 采样稳定、几乎零开销，也免掉了 PDH 冷启动那 300ms~4.5 秒。采样还没拿到有效间隔时显示 `…` 而不是 `0%`。
+- **CPU 频率**：性能计数器 `Processor Information\% of Maximum Frequency`（当前占最高频率的百分比）× 注册表基准频率。
 - **网络速率**：`NetworkInterface` 字节差值秒算；条状图按峰值归一化，数字按量级自适应 `B/K/M/G` 前缀。
+- **把手实时条**：CPU / 内存 / GPU / 显存直接用百分比；网速按**单块物理网卡的链路利用率**（`字节/秒 × 8 ÷ 网卡速率`，多网卡取最大值，再开方缩放），并排除 Hyper-V / WSL / VPN / 隧道等虚拟网卡——它们的 10Gbps 链路速率与真实流量无关，混入分母会把条压成几个像素、看起来“一直不动”。**每 500ms 采样一次**，UI 发现快照引用变了才重绘（不再按固定节拍硬刷），因此数字与条都跟得上真实变化；把手上两条指标各有一条独立底轨，数值再低也至少留 2px 可见。
 - **磁盘读写**：`PhysicalDisk` 计数器判定活动灯 + 字节差值算速率。
+- **内存 / 显存怎么区分**：显存按进程取值于 WDDM 计数器 `GPU Process Memory`（实例名形如 `pid_1234_luid_...`，取 `Dedicated Usage + Shared Usage`），内存取 `max(工作集, 提交大小)`；两者都有就标 `显存+内存`，只有显存标 `显存`，否则标 `内存`。注意不能用 `GPU Adapter Memory`——那是按适配器统计的，没有进程实例。
+- **模型占用（ollama）**：进程吃内存 ≠ 进程有病。`llama-server` 常驻 3~4GB 是模型权重，杀进程只会让下次问答重新加载、还可能拖垮 ollama 服务；正确做法是调 `POST /api/generate {"model":...,"keep_alive":0}` 让服务端自己卸载权重（实测本机 `llama3.2:3b` 3682MB → `llama-server` 退出、内存归零、`/api/ps` 为空，ollama 本体存活）。`expires_at` 年份 ≥ 今年+1 说明 `keep_alive` 被设成了极大值（永不释放），模型页会直接标出来。
 - **鼠标穿透**：`user32.dll` 的 `SetWindowLong` 设置 `WS_EX_TRANSPARENT` 扩展样式。
-- **单实例**：命名互斥体 `SysInfoDash_SingleInstance`。
+- **单实例**：命名互斥体 `SysInfoDash_SingleInstance`；再次启动时不弹「已经在运行」，而是向已有窗口发送注册窗口消息（兜底再按进程名找主窗口）把它唤到前台。
+
+## 启动耗时（实测）
+
+同一台机器（i5-1155G7 / 16G / 100% 缩放）连续多次冷启动，按 `diagnose.log` 打点：
+
+| 阶段 | 耗时 |
+|---|---|
+| 单实例检查 + DPI 声明 | 0~1ms |
+| 构造窗口（配置 → 字体 → 菜单 → 托盘） | 43~56ms |
+| **进程启动 → 窗口出现在屏幕上** | **约 100ms** |
+| 后台采集器就绪（CPU 基线 / 网卡 / 磁盘计数器） | +370~400ms（不挡窗口；其中 CPU 基线已降到 0ms） |
+| 显存容量（命中缓存） | +3ms（原来每次启动都跑 dxdiag，最长可等 30 秒） |
+
+关键改动（这一轮为“启动更快”所做的）：
+1. 性能计数器全部挪到窗口显示**之后**的后台线程（`InitCounters`），窗口不再等 PDH 初始化；
+2. CPU 利用率不再依赖 `Processor` 计数器，改为 `GetSystemTimes` 差分，采集器初始化里的 `cpuBase` 从 340~4600ms 降到 **0ms**；
+3. 右键菜单改为**第一次右键才构建**（20+ 项 + 子菜单约 25ms）；
+4. 配置 / 缓存读写换成自带的 `JsonMini`，不再加载 `System.Web.Extensions`（配置加载 42ms → 5ms）；
+5. 显存容量按显卡指纹缓存，dxdiag 只在「换卡 / 缓存失效且容量不全」时跑；
+6. 单实例冲突改为唤醒已有窗口，不再弹框阻塞；
+7. 采集器延迟到 `OnShown` 创建（首帧不等采集）。
+
+## 温度传感器后端（内置 LibreHardwareMonitor 库）
+
+Windows 自带 API 拿不到可信的 CPU 核心温度：ACPI 热区（`Win32_PerfFormattedData_Counters_ThermalZoneInformation`）在绝大多数消费级主板上给的是机箱类固定值（本机恒为 30.1°C，CPU 从 8% 压到 80% 都不动）。真实核心温度只能读 MSR / EC，必须走内核驱动。
+
+程序因此**在自己的进程内加载 LibreHardwareMonitor 的库读传感器**，不再需要单独的 LHM 界面进程、也不走 8085 web 接口：
+
+1. 库文件：`build.ps1` 把 `tools\LibreHardwareMonitor\` 下的 dll 复制到 exe 同目录；程序用**反射**在运行时加载 `LibreHardwareMonitorLib.dll`，编译期不引用它
+2. 读取方式：`Computer` 只启用 CPU / GPU / 主板三类；CPU 温度按 `CPU Package` → `Core Max` → `Core Average` → 主板 `CPU Core` 优先级取值；GPU 取 `GPU Core`
+3. 权限：有库文件时读 MSR/EC 需要管理员权限，程序会自动以管理员身份重新拉起自己；**用户在 UAC 里点取消，程序就不启动**（避免以低权限运行却假装有温度）
+4. 缺库时：**程序照常启动（不崩溃、不申请提权），温度显示 `N/A`，并弹提示说明怎么补全**：
+   - 下载 [LibreHardwareMonitor v0.9.6](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip)
+   - 解压后把其中的 `LibreHardwareMonitorLib.dll`、`HidSharp.dll` 等全部 dll 复制到 exe 同目录（提示框里会显示实际的目标路径）
+   - 以管理员身份重新启动即可读到真实温度（也可直接从完整版程序目录复制 dll）
+5. 开机自启：程序以管理员权限运行时会把自启改登记为「登录时 + 最高权限」的计划任务 `SysInfoDash-AutoStart`，并清掉旧的 `HKCU\Run` 项，这样开机登录时不弹 UAC；关闭自启时会一并删除该任务
+
+分发方式两种：只拷 `SysInfoDash.exe`（可运行、温度 N/A）或连 dll 一起拷（约 4.4MB，有真实温度）。
+
+## 自检工具
+
+- `tools\preview\Preview.exe <exe路径> <输出目录>`：反射加载 `SysInfoDash.exe` → 构造 `MainForm` → 离屏 `DrawToBitmap` 出 `panel.png` / `handle.png` / `docked.png`，并打印快照实时数值、菜单项数量、把手「非背景色像素数」。用于验证绘制与实时数据（不依赖截屏，绕开“窗口被别的置顶窗口挡住”的问题）。
+- `tools\cfgtest\CfgTest.exe <exe路径>`：验证 `AppConfig.Load / Save` 读写往返。
 
 ## 已知限制
 
-- CPU / GPU 温度取决于硬件是否暴露传感器；核显与部分主板显示 `N/A`。
+- **有传感器库时必须以管理员身份运行**（读 CPU 温度要靠内核驱动读 MSR/EC），取消 UAC 授权程序直接退出；**没有库文件时不要求提权，只是温度显示 `N/A`**。
+- CPU / GPU 温度取决于硬件是否暴露对应传感器；读不到时显示 `N/A`，不会用 ACPI 热区的僵值凑数。
+- Windows 11 若开启了「内核隔离 / 内存完整性」，WinRing0 类驱动可能被系统阻止，届时温度会显示 `N/A`。
 - 鼠标穿透下窗口不可直接操作，需经托盘菜单解除。
 - 窗口为无边框自绘，无系统圆角 / 阴影（设计如此，保持轻量）。
+- 本机为 100% 单屏环境，多显示器 / 高 DPI 切换只能保证代码路径正确（`WM_DPICHANGED` + 逻辑像素布局），未做真机多屏实测。
 
 ## 许可
 

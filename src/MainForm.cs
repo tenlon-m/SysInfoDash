@@ -1,17 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.IO;
+using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Runtime.InteropServices;
 
 namespace SysInfoDash
 {
-    internal enum DockEdge { Left, Right, Top, Bottom }
-    internal enum DockState { Free, DockedExpanded, DockedHandle }
-
     /// <summary>主题配色。</summary>
     internal class Palette
     {
@@ -31,7 +31,7 @@ namespace SysInfoDash
         private int LabelW = 46;
         private int BarW = 70;
         private int HandleLen = 120;      // 把手长度
-        private int HandleThick = 8;     // 把手厚度
+        private int HandleThick = 10;     // 把手厚度（太薄看不清双指标条，10 更易辨识）
         private int DockEdgePx = 14;     // 吸附判定阈值
         private float _s = 1f;           // 字号缩放系数 = FontSize / 9
         private int _barH = 8;           // 条形高度（随字号缩放）
@@ -42,19 +42,31 @@ namespace SysInfoDash
         private AppConfig _config;
         private NotifyIcon _tray;
         private ContextMenuStrip _menu;
+        private bool _menuBuilt;   // 菜单项是否已按需构建（见 EnsureMenuBuilt）
+        private ZombieCleanerForm _cleaner;
         private System.Windows.Forms.Timer _uiTimer;
         private int _tick;
+        private SysInfoSnapshot _lastSnap;   // 上次重绘时用的快照，用于“有新数据才重绘”
 
         private Palette _p;
         private Font _font;
         private Font _smallFont;
         private float _dpi = 1f;               // 实际DPI / 96，用于物理像素换算
+        private int _dpiForFont = 96;          // 当前屏幕 DPI（100% = 96），用于重算字体
 
-        private DockState _dock = DockState.Free;
-        private DockEdge _dockEdge = DockEdge.Right;
+        // 贴边状态机（状态、几何、配置同步都在 DockController 里，窗口只负责鼠标与绘制）
+        private DockLayout _dockLayout = new DockLayout();
+        private DockController _dockCtl;
+
         private bool _dragging;
         private Point _dragScreenStart;   // 拖动起点（屏幕坐标，避免客户端坐标反馈导致滞后）
         private Point _winStart;
+
+        // 把手悬停：延迟 400ms 才展开，避免鼠标扫过边缘时误展开；悬停时显示实时数值气泡
+        private System.Windows.Forms.Timer _hoverTimer;
+        private ToolTip _tip;
+        private bool _hoverPending;
+        private bool _hovering;
 
         // 菜单引用（用于刷新勾选状态）
         private ToolStripMenuItem _miToggle;
@@ -74,16 +86,24 @@ namespace SysInfoDash
         public MainForm()
         {
             Text = "SysInfoDash";
+            Stopwatch csw = Stopwatch.StartNew();
             _config = AppConfig.Load();
+            long mLoad = csw.ElapsedMilliseconds;
             ComputeLayout();
             ApplyTheme();
-            _font = new Font("Segoe UI", _config.FontSize);
-            _smallFont = new Font("Segoe UI", Math.Max(6f, _config.FontSize * 0.833f));
+            long mCfg = csw.ElapsedMilliseconds;
+            AppLog.Info("ctor: load=" + mLoad + " layout=" + (mCfg - mLoad));
 
-            // 进程为 DPI aware，所有窗口坐标均为物理像素；
+            // 进程为 Per-Monitor DPI aware，所有窗口坐标均为物理像素；
             // 布局按 96 基准设计，这里取实际缩放系数（>1 放大，=1 不变）
             try { using (Graphics g = CreateGraphics()) _dpi = g.DpiX / 96f; } catch { }
             if (_dpi <= 0f) _dpi = 1f;
+
+            // 字体用“像素”为单位：这样字号只跟逻辑布局有关，不会在 150%/200% 屏上
+            // 被 GDI+ 按点值放大一次、再被 ScaleTransform 放大一次（双重放大）。
+            _font = MakeFont(_config.FontSize);
+            _smallFont = MakeFont(Math.Max(6f, _config.FontSize * 0.833f));
+            long mFont = csw.ElapsedMilliseconds;
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -93,10 +113,44 @@ namespace SysInfoDash
             DoubleBuffered = true;
             AutoScaleMode = AutoScaleMode.None;
 
-            BuildMenu();
-            ContextMenuStrip = _menu;
+            // 贴边状态机：尺寸参数跟随字号（ComputeLayout 已算好），DPI 用委托实时读取，
+            // 这样多显示器换屏（WM_DPICHANGED）后无需重建控制器。
+            _dockLayout.HandleLen = HandleLen;
+            _dockLayout.HandleThick = HandleThick;
+            _dockLayout.EdgePx = DockEdgePx;
+            _dockCtl = new DockController(this, _config, _dockLayout,
+                delegate { return DesiredSize(); }, delegate { return (double)_dpi; });
 
-            _collector = new SysInfoCollector();
+            // 右键菜单有 20+ 项（还带多层子菜单），构造实测 25ms 左右，属于纯启动开销。
+            // 这里先挂一个空菜单（几乎零成本），第一次右键或托盘点击时再按需填充。
+            _menu = new ContextMenuStrip();
+            _menu.ShowImageMargin = false;
+            // 关键：ShowImageMargin=false 会让勾选标记没有绘制区域，
+            // 必须开启 ShowCheckMargin 才会预留“勾选列”，否则 √ 永远不显示。
+            _menu.ShowCheckMargin = true;
+            _menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                EnsureMenuBuilt();
+                RefreshMenuChecks();
+            };
+            ContextMenuStrip = _menu;
+            long mMenu = csw.ElapsedMilliseconds;
+
+            // 悬停提示（把手上显示所选指标的实时数值）
+            ActivateMessage();     // 提前注册“叫醒已有窗口”的消息号
+            _tip = new ToolTip();
+            _tip.InitialDelay = 500;
+            _tip.ReshowDelay = 0;
+            _tip.AutoPopDelay = 30000;
+            _tip.ShowAlways = true;
+
+            _hoverTimer = new System.Windows.Forms.Timer();
+            _hoverTimer.Interval = 400;     // 悬停 0.4 秒再展开，避免鼠标扫过屏幕边缘就误展开
+            _hoverTimer.Tick += delegate(object s, EventArgs e) { OnHoverElapsed(); };
+
+            // 采集器不在这里创建：SysInfoCollector 的构造函数要建多个性能计数器、
+            // 枚举网卡与磁盘实例（几十毫秒），放在窗口显示之后创建可以让首帧立刻出来。
+            // 见 EnsureCollector()。
 
             _uiTimer = new System.Windows.Forms.Timer();
             _uiTimer.Interval = 200;
@@ -104,6 +158,10 @@ namespace SysInfoDash
             _uiTimer.Start();
 
             BuildTray();
+
+            // 启动耗时分解：配置/字体/菜单/托盘各占多少。只有一行，用来指导后续提速。
+            AppLog.Info("ctor: cfg=" + mCfg + " font=" + (mFont - mCfg) + " menu=" + (mMenu - mFont)
+                + " tray=" + (csw.ElapsedMilliseconds - mMenu) + " total=" + csw.ElapsedMilliseconds + "ms");
         }
 
         // ================= 窗口生命周期 =================
@@ -114,15 +172,25 @@ namespace SysInfoDash
             SyncAutoStart();   // 自愈：使开机启动项与当前 exe 位置保持一致
             Size sz = DesiredSize();
             SetBounds(0, 0, sz.Width, sz.Height);
-            ApplyStartupPosition();
+
+            // 恢复上次的贴边状态（展开/把手）与位置
+            _dockCtl.RestoreFromConfig();
+            if (!_dockCtl.IsDocked) ApplyStartupPosition();
 
             // 通过开机启动项（带 /tray 参数）拉起时，直接隐藏到托盘
             if (LaunchedToTray())
+            {
                 Hide();
+                EnsureCollector();   // 隐藏时不会绘制，采集可以立刻开始
+            }
 
             // 应用不透明度与鼠标穿透（需在窗口句柄创建后设置）
             this.Opacity = _config.Opacity;
             ApplyClickThrough();
+
+            // 调试/快捷入口：带 /cleaner 启动时直接打开僵尸进程清理面板
+            foreach (string a in Environment.GetCommandLineArgs())
+                if (a.Equals("/cleaner", StringComparison.OrdinalIgnoreCase)) { ShowZombieCleaner(); break; }
         }
 
         private static bool LaunchedToTray()
@@ -130,6 +198,29 @@ namespace SysInfoDash
             foreach (string a in Environment.GetCommandLineArgs())
                 if (a.Equals("/tray", StringComparison.OrdinalIgnoreCase)) return true;
             return false;
+        }
+
+        // 窗口已经显示出来（首帧画完）之后再启动采集：SysInfoCollector 构造要建
+        // 多个性能计数器、枚举网卡与磁盘实例，把它挪出启动路径，窗口出现得更快。
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            AppLog.Info("window shown");
+            EnsureCollector();
+        }
+
+        private void EnsureCollector()
+        {
+            if (_collector != null) return;
+            try
+            {
+                _collector = new SysInfoCollector();
+                AppLog.Info("collector started");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("collector-start", ex);
+            }
         }
 
         // ================= 鼠标穿透（点击穿透到下层窗口） =================
@@ -167,7 +258,8 @@ namespace SysInfoDash
         {
             try
             {
-                if (_dock == DockState.Free)
+                if (_dockCtl != null) _dockCtl.SyncConfig();   // 贴边位置/折叠状态落盘
+                if (_dockCtl == null || _dockCtl.State == DockState.Free)
                 {
                     _config.PosX = Left;
                     _config.PosY = Top;
@@ -179,22 +271,118 @@ namespace SysInfoDash
                 if (_font != null) _font.Dispose();
                 if (_smallFont != null) _smallFont.Dispose();
             }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("cleanup", ex); }
         }
 
         private void ExitApp()
         {
             try
             {
-                _config.PosX = Left;
-                _config.PosY = Top;
+                if (_dockCtl != null) _dockCtl.SyncConfig();
+                if (_dockCtl == null || _dockCtl.State == DockState.Free)
+                {
+                    _config.PosX = Left;
+                    _config.PosY = Top;
+                }
                 _config.Save();
                 if (_collector != null) { _collector.Dispose(); _collector = null; }
                 if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
                 if (_uiTimer != null) { _uiTimer.Stop(); _uiTimer.Dispose(); _uiTimer = null; }
             }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("exit-app", ex); }
             Application.Exit();
+        }
+
+        // ================= 高 DPI / 二次启动激活 =================
+
+        private const int WM_DPICHANGED = 0x02E0;
+        private static uint _activateMsg;
+
+        /// <summary>以“像素”为单位构造字体，配合 OnPaint 里的 ScaleTransform 做统一逻辑缩放。</summary>
+        private static Font MakeFont(float points)
+        {
+            return new Font("Segoe UI", points * 96f / 72f, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+
+        /// <summary>其它实例发来“显示已有窗口”消息时的消息号（同一个字符串全系统一致）。</summary>
+        private static uint ActivateMessage()
+        {
+            if (_activateMsg == 0)
+                _activateMsg = NativeMethods.RegisterWindowMessage("SysInfoDash_Activate");
+            return _activateMsg;
+        }
+
+        // 从窗口句柄读实际 DPI（多显示器时每块屏可能不同）；拿不到就保持当前值
+        private void RefreshDpiFromWindow()
+        {
+            try
+            {
+                if (!IsHandleCreated) return;
+                uint dpi = NativeMethods.GetDpiForWindow(this.Handle);
+                if (dpi >= 72 && dpi <= 480)
+                {
+                    _dpiForFont = (int)dpi;
+                    _dpi = dpi / 96f;
+                }
+            }
+            catch (Exception ex) { AppLog.Warn("dpi-refresh", ex); }
+        }
+
+        // DPI 变化后：重算贴边几何（把手尺寸以物理像素计），窗口回到正确尺寸
+        private void OnDpiChangedInternal()
+        {
+            try
+            {
+                if (_dockCtl != null && _dockCtl.IsDocked)
+                {
+                    if (_dockCtl.State == DockState.DockedHandle) _dockCtl.Collapse();
+                    else _dockCtl.Expand();
+                }
+                else
+                {
+                    ResizeToContent();
+                }
+                Invalidate();
+            }
+            catch (Exception ex) { AppLog.Warn("dpi-change", ex); }
+        }
+
+        // 被第二个实例唤醒：从托盘/隐藏状态显示出来并置顶一次，让用户“看得见反应”
+        private void BringToFrontFromOtherInstance()
+        {
+            try
+            {
+                if (!Visible) Show();
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                TopMost = true;
+                Activate();
+                Invalidate();
+            }
+            catch (Exception ex) { AppLog.Warn("activate", ex); }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_DPICHANGED)
+            {
+                RefreshDpiFromWindow();
+                OnDpiChangedInternal();
+                base.WndProc(ref m);
+                return;
+            }
+            if (_activateMsg != 0 && (uint)m.Msg == _activateMsg)
+            {
+                BringToFrontFromOtherInstance();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // 句柄创建后才知道真正的屏幕 DPI（Per-Monitor 下每个窗口可能不同）
+            RefreshDpiFromWindow();
         }
 
         // ================= 尺寸与位置 =================
@@ -244,7 +432,7 @@ namespace SysInfoDash
             LabelW = (int)Math.Round(46 * _s);
             BarW = (int)Math.Round(70 * _s);
             HandleLen = (int)Math.Round(120 * _s);
-            HandleThick = (int)Math.Round(8 * _s);
+            HandleThick = (int)Math.Round(10 * _s);
             DockEdgePx = (int)Math.Round(14 * _s);
             _barH = (int)Math.Round(8 * _s);
             _textOffY = (int)Math.Round(3 * _s);
@@ -257,14 +445,14 @@ namespace SysInfoDash
         private void ResizeToContent()
         {
             Size want = DesiredSize();
-            if (_dock == DockState.Free)
+            if (_dockCtl.State == DockState.Free)
             {
                 if (Width != want.Width || Height != want.Height)
                     SetBounds(Left, Top, want.Width, want.Height);
             }
-            else if (_dock == DockState.DockedExpanded)
+            else if (_dockCtl.State == DockState.DockedExpanded)
             {
-                Rectangle r = GetDockedRect(_dockEdge, false);
+                Rectangle r = _dockCtl.Rect(false);
                 if (Width != r.Width || Height != r.Height)
                     SetBounds(r.X, r.Y, r.Width, r.Height);
             }
@@ -288,6 +476,81 @@ namespace SysInfoDash
                 Rectangle wa = Screen.PrimaryScreen.WorkingArea;
                 Location = new Point(wa.Right - Width - 20, wa.Bottom - Height - 20);
             }
+            // 左上角虽在屏幕内，窗口也可能大半在屏幕外，统一自愈
+            EnsureWindowVisible();
+        }
+
+        // 把窗口左上角限制在虚拟桌面内，保证至少 48x24 像素可见
+        private static Point ClampToVirtualScreen(Point pt, Size size)
+        {
+            Rectangle vs = SystemInformation.VirtualScreen;
+            const int keepW = 48;
+            const int keepH = 24;
+            int minX = vs.Left - size.Width + keepW;
+            int maxX = vs.Right - keepW;
+            int minY = vs.Top - size.Height + keepH;
+            int maxY = vs.Bottom - keepH;
+            int x = Math.Max(minX, Math.Min(maxX, pt.X));
+            int y = Math.Max(minY, Math.Min(maxY, pt.Y));
+            return new Point(x, y);
+        }
+
+        // 窗口若基本落在所有屏幕之外，则拉回主屏右下角（兜底自愈）
+        private void EnsureWindowVisible()
+        {
+            try
+            {
+                // 贴边（展开/把手）状态下位置由 DockController.Rect 依屏幕工作区计算，必然在屏内；
+                // 把手宽度只有 8~10px，若按"可见面积"判定会被误判成出屏而强行重置位置
+                if (_dockCtl.State != DockState.Free) return;
+                Rectangle wr = new Rectangle(Location, Size);
+                bool ok = false;
+                foreach (Screen scr in Screen.AllScreens)
+                {
+                    Rectangle inter = Rectangle.Intersect(wr, scr.WorkingArea);
+                    if (inter.Width >= 48 && inter.Height >= 24) { ok = true; break; }
+                }
+                if (ok) return;
+
+                _dockCtl.Undock();
+                Size want = DesiredSize();
+                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                SetBounds(wa.Right - want.Width - 20, wa.Bottom - want.Height - 20, want.Width, want.Height);
+            }
+            catch (Exception ex) { AppLog.Warn("startup-position", ex); }
+        }
+
+        // 菜单"重置窗口位置"：拉回鼠标所在屏幕的右下角
+        private void ResetWindowPosition()
+        {
+            try
+            {
+                _dockCtl.Undock();
+                Size want = DesiredSize();
+                Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+                SetBounds(wa.Right - want.Width - 20, wa.Bottom - want.Height - 20, want.Width, want.Height);
+                if (!Visible) Show();
+                Activate();
+                Invalidate();
+            }
+            catch (Exception ex) { AppLog.Warn("ensure-visible", ex); }
+        }
+
+        // 打开"清理僵尸进程"面板（只列候选，需人工勾选并二次确认，不会自动结束进程）
+        private void ShowZombieCleaner()
+        {
+            try
+            {
+                if (_cleaner != null && !_cleaner.IsDisposed)
+                {
+                    if (!_cleaner.Visible) _cleaner.Show();
+                    _cleaner.Activate();
+                    return;
+                }
+                _cleaner = new ZombieCleanerForm();
+                _cleaner.Show();
+            }
+            catch (Exception ex) { AppLog.Warn("zombie-cleaner", ex); }
         }
 
         // ================= 定时刷新 =================
@@ -295,17 +558,40 @@ namespace SysInfoDash
         private void OnUiTick()
         {
             _tick++;
-            if (_tick % 5 == 0)
+
+            // 重绘策略：采集线程每 500ms 生成一个新快照，UI 每 200ms 检查一次引用是否变化。
+            // 只在“真的有新数据”时重绘，既不重复画同一帧，也不会跳过任何一帧。
+            SysInfoSnapshot snap = (_collector != null) ? _collector.Current : null;
+            if (!ReferenceEquals(snap, _lastSnap))
             {
-                ResizeToContent();
+                _lastSnap = snap;
                 Invalidate();
+                if (_hovering) ShowHandleTip();     // 悬停气泡跟着刷新
             }
+            else if (_dockCtl.State == DockState.DockedHandle)
+            {
+                Invalidate();   // 折叠成把手时窗口只有几像素，重绘几乎无成本
+            }
+
+            if (_tick % 5 == 0)
+                ResizeToContent();
+
+            // 拖拽中丢失鼠标捕获（如 Alt+Tab 打断）时结束拖拽，避免窗口卡在屏幕外
+            if (_dragging && !Capture)
+            {
+                _dragging = false;
+                EnsureWindowVisible();
+                TryDock();
+            }
+
+            // 位置自愈：窗口绝大部分落到屏幕外时自动拉回可见区域
+            EnsureWindowVisible();
 
             // 悬浮托盘图标时显示系统信息：定期把最新快照写入托盘 ToolTip
             UpdateTrayTooltip();
 
             // 贴边展开时，鼠标移出窗口则收回为把手
-            if (_dock == DockState.DockedExpanded && !_dragging && (_menu == null || !_menu.Visible))
+            if (_dockCtl.State == DockState.DockedExpanded && !_dragging && (_menu == null || !_menu.Visible))
             {
                 Rectangle r = new Rectangle(PointToScreen(Point.Empty), Size);
                 r.Inflate(2, 2);
@@ -315,69 +601,24 @@ namespace SysInfoDash
 
         // ================= 贴边吸附 / 悬浮显隐 =================
 
-        private Rectangle GetDockedRect(DockEdge edge, bool handle)
-        {
-            Rectangle wa = Screen.FromControl(this).WorkingArea;
-            Size want = DesiredSize();
-            if (handle)
-            {
-                int hlen = ScalePx(HandleLen);
-                int hthick = ScalePx(HandleThick);
-                if (edge == DockEdge.Left)
-                    return new Rectangle(wa.Left, wa.Top + (wa.Height - hlen) / 2, hthick, hlen);
-                if (edge == DockEdge.Right)
-                    return new Rectangle(wa.Right - hthick, wa.Top + (wa.Height - hlen) / 2, hthick, hlen);
-                if (edge == DockEdge.Top)
-                    return new Rectangle(wa.Left + (wa.Width - hlen) / 2, wa.Top, hlen, hthick);
-                return new Rectangle(wa.Left + (wa.Width - hlen) / 2, wa.Bottom - hthick, hlen, hthick);
-            }
-            if (edge == DockEdge.Left)
-                return new Rectangle(wa.Left, wa.Top + (wa.Height - want.Height) / 2, want.Width, want.Height);
-            if (edge == DockEdge.Right)
-                return new Rectangle(wa.Right - want.Width, wa.Top + (wa.Height - want.Height) / 2, want.Width, want.Height);
-            if (edge == DockEdge.Top)
-                return new Rectangle(wa.Left + (wa.Width - want.Width) / 2, wa.Top, want.Width, want.Height);
-            return new Rectangle(wa.Left + (wa.Width - want.Width) / 2, wa.Bottom - want.Height, want.Width, want.Height);
-        }
-
-        private void DockTo(DockEdge edge)
-        {
-            _dockEdge = edge;
-            Rectangle r = GetDockedRect(edge, false);
-            _dock = DockState.DockedExpanded;
-            SetBounds(r.X, r.Y, r.Width, r.Height);
-        }
-
-        private void TryDock()
-        {
-            Rectangle wa = Screen.FromControl(this).WorkingArea;
-            if (Left <= wa.Left + DockEdgePx) DockTo(DockEdge.Left);
-            else if (Right >= wa.Right - DockEdgePx) DockTo(DockEdge.Right);
-            else if (Top <= wa.Top + DockEdgePx) DockTo(DockEdge.Top);
-            else if (Bottom >= wa.Bottom - DockEdgePx) DockTo(DockEdge.Bottom);
-        }
+        private void TryDock() { _dockCtl.TryDockFromBounds(); }
 
         private void ExpandFromHandle()
         {
-            Rectangle r = GetDockedRect(_dockEdge, false);
-            _dock = DockState.DockedExpanded;
-            SetBounds(r.X, r.Y, r.Width, r.Height);
+            StopHover();
+            _dockCtl.Expand();
             Invalidate();
         }
 
         private void CollapseToHandle()
         {
-            Rectangle r = GetDockedRect(_dockEdge, true);
-            _dock = DockState.DockedHandle;
-            SetBounds(r.X, r.Y, r.Width, r.Height);
+            _dockCtl.Collapse();
             Invalidate();
         }
 
         private void UndockToFree()
         {
-            _dock = DockState.Free;
-            Size want = DesiredSize();
-            SetBounds(Left, Top, want.Width, want.Height);
+            _dockCtl.Undock();
             Invalidate();
         }
 
@@ -388,12 +629,8 @@ namespace SysInfoDash
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left)
             {
-                if (_dock != DockState.Free)
-                {
-                    _dock = DockState.Free;
-                    Size want = DesiredSize();
-                    SetBounds(Left, Top, want.Width, want.Height);
-                }
+                StopHover();
+                if (_dockCtl.State != DockState.Free) _dockCtl.Undock();
                 _dragging = true;
                 _dragScreenStart = Cursor.Position;
                 _winStart = new Point(Left, Top);
@@ -408,8 +645,11 @@ namespace SysInfoDash
             {
                 // 用屏幕坐标计算，避免客户端坐标随窗口移动产生反馈滞后
                 Point p = Cursor.Position;
-                Left = _winStart.X + (p.X - _dragScreenStart.X);
-                Top = _winStart.Y + (p.Y - _dragScreenStart.Y);
+                Point target = new Point(_winStart.X + (p.X - _dragScreenStart.X),
+                                         _winStart.Y + (p.Y - _dragScreenStart.Y));
+                target = ClampToVirtualScreen(target, Size);   // 禁止把窗口拖出屏幕
+                Left = target.X;
+                Top = target.Y;
             }
         }
 
@@ -420,6 +660,7 @@ namespace SysInfoDash
             {
                 _dragging = false;
                 Capture = false;
+                EnsureWindowVisible();
                 TryDock();
             }
         }
@@ -427,10 +668,56 @@ namespace SysInfoDash
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
-            if (_dock == DockState.DockedHandle) ExpandFromHandle();
+            // 鼠标碰到把手：不立即展开（避免扫过屏幕边缘就弹出来），
+            // 先起 400ms 计时器，同时把所选指标的实时值显示在气泡里。
+            if (_dockCtl.IsHandle) StartHover();
         }
 
-        // ================= 绘制 =================
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            StopHover();
+        }
+
+        // ================= 把手悬停 =================
+
+        private void StartHover()
+        {
+            _hovering = true;
+            if (_hoverTimer != null)
+            {
+                _hoverPending = true;
+                _hoverTimer.Stop();
+                _hoverTimer.Start();
+            }
+            ShowHandleTip();
+        }
+
+        private void StopHover()
+        {
+            _hovering = false;
+            _hoverPending = false;
+            if (_hoverTimer != null) _hoverTimer.Stop();
+            if (_tip != null) _tip.RemoveAll();
+        }
+
+        private void OnHoverElapsed()
+        {
+            if (_hoverTimer != null) _hoverTimer.Stop();
+            if (!_hoverPending) return;
+            _hoverPending = false;
+            if (_dockCtl.IsHandle) ExpandFromHandle();
+        }
+
+        // 把手上悬停时用气泡显示“选中指标”的实时数值；数据变化时刷新，但保持气泡可见
+        private void ShowHandleTip()
+        {
+            if (_tip == null || !_hovering) return;
+            List<string> ids = DockMetrics.Valid(_config);
+            string text = DockMetrics.TooltipText(ids, (_collector != null) ? _collector.Current : null, _config.Unit);
+            if (String.IsNullOrEmpty(text)) { _tip.RemoveAll(); return; }
+            _tip.Show(text, this, Width / 2 + 4, Height / 2, 4000);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -441,16 +728,20 @@ namespace SysInfoDash
             g.ScaleTransform(_dpi, _dpi);
             Palette p = _p;
 
-            if (_dock == DockState.DockedHandle)
+            if (_dockCtl.IsHandle)
             {
-                DrawHandle(g, p);
+                int hw = Math.Max(1, (int)Math.Round(ClientSize.Width / _dpi));
+                int hh = Math.Max(1, (int)Math.Round(ClientSize.Height / _dpi));
+                bool vertical = (_dockCtl.Edge == DockEdge.Left || _dockCtl.Edge == DockEdge.Right);
+                HandleRenderer.Draw(g, hw, hh, vertical, p, HandleLen,
+                    DockMetrics.Valid(_config), (_collector != null) ? _collector.Current : null);
                 return;
             }
 
             // 客户区物理像素 → 逻辑像素
             int w = Math.Max(1, (int)Math.Round(ClientSize.Width / _dpi));
             int h = Math.Max(1, (int)Math.Round(ClientSize.Height / _dpi));
-            using (GraphicsPath path = RoundedPath(1, 1, w - 2, h - 2, 8))
+            using (GraphicsPath path = GraphicsUtil.RoundedPath(1, 1, w - 2, h - 2, 8))
             using (Brush bg = new SolidBrush(p.Bg))
             using (Pen border = new Pen(p.Border))
             {
@@ -486,175 +777,13 @@ namespace SysInfoDash
             }
         }
 
-        private static GraphicsPath RoundedPath(int x, int y, int w, int h, int r)
-        {
-            GraphicsPath path = new GraphicsPath();
-            if (w <= 0 || h <= 0)
-            {
-                path.AddRectangle(new Rectangle(x, y, Math.Max(1, w), Math.Max(1, h)));
-                return path;
-            }
-            int d = r * 2;
-            path.AddArc(x, y, d, d, 180, 90);
-            path.AddArc(x + w - d, y, d, d, 270, 90);
-            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-            path.AddArc(x, y + h - d, d, d, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
-
-        private void FillRoundedRect(Graphics g, Brush b, int x, int y, int w, int h, int r)
-        {
-            using (GraphicsPath path = RoundedPath(x, y, w, h, r))
-                g.FillPath(b, path);
-        }
-
-        // 靠边把手可显示的候选指标（id 同时用于配置与菜单）
-        private static readonly string[] DockCandidates = { "cpu", "mem", "gpu", "gpumem", "netdown", "netup" };
-
-        private static string DockLabel(string id)
-        {
-            switch (id)
-            {
-                case "cpu": return "CPU 利用率";
-                case "mem": return "内存占用";
-                case "gpu": return "GPU 利用率";
-                case "gpumem": return "GPU 显存";
-                case "netdown": return "下载速度";
-                case "netup": return "上传速度";
-                default: return id;
-            }
-        }
-
-        private static Color DockColor(string id, Palette p)
-        {
-            switch (id)
-            {
-                case "cpu": return p.Cpu;
-                case "mem": return p.Mem;
-                case "gpu": return p.Gpu;
-                case "gpumem": return p.GpuMem;
-                case "netdown": return p.Net;
-                case "netup": return p.Temp;
-                default: return p.Text;
-            }
-        }
-
-        // 解析指标当前比例（0~1）
-        private static double DockRatio(string id, SysInfoSnapshot s)
-        {
-            if (s == null) return 0;
-            double r = 0;
-            switch (id)
-            {
-                case "cpu": r = s.CpuUsage / 100.0; break;
-                case "mem": r = (double)s.MemUsedMB / Math.Max(1UL, s.MemTotalMB); break;
-                case "gpu": r = s.GpuUsage.HasValue ? s.GpuUsage.Value / 100.0 : 0; break;
-                case "gpumem": r = (double)s.GpuDedUsedMB / Math.Max(1UL, s.GpuDedTotalMB); break;
-                // 把手网速条按“链路利用率”显示（相对网卡速率），能真实反映速度大小并随速度变化；
-                // 再用 sqrt 缩放，使低速也肉眼可见，同时避免稳态下载时把条“顶满”而看不出变化。
-                // 若链路速率未知（为 0），回退到相对峰值（同样 sqrt），至少能显示活动变化。
-                case "netdown":
-                    r = (s.NetLinkBits > 0)
-                        ? (s.NetDownBps * 8.0) / s.NetLinkBits
-                        : (s.NetDownPeak > 0 ? s.NetDownBps / s.NetDownPeak : 0);
-                    r = Math.Sqrt(r);
-                    break;
-                case "netup":
-                    r = (s.NetLinkBits > 0)
-                        ? (s.NetUpBps * 8.0) / s.NetLinkBits
-                        : (s.NetUpPeak > 0 ? s.NetUpBps / s.NetUpPeak : 0);
-                    r = Math.Sqrt(r);
-                    break;
-            }
-            if (r < 0) r = 0; if (r > 1) r = 1;
-            return r;
-        }
-
-        private List<string> ValidDockMetrics()
-        {
-            List<string> res = new List<string>();
-            if (_config.DockMetrics != null)
-                foreach (string id in _config.DockMetrics)
-                    if (Array.IndexOf(DockCandidates, id) >= 0 && !res.Contains(id))
-                        res.Add(id);
-            while (res.Count > 2) res.RemoveAt(0);
-            return res;
-        }
-
-        private void DrawHandle(Graphics g, Palette p)
-        {
-            int w = Math.Max(1, (int)Math.Round(ClientSize.Width / _dpi));
-            int h = Math.Max(1, (int)Math.Round(ClientSize.Height / _dpi));
-            bool vertical = (_dockEdge == DockEdge.Left || _dockEdge == DockEdge.Right);
-            using (Brush bg = new SolidBrush(p.Bg))
-            using (Pen border = new Pen(p.Border))
-            {
-                if (vertical)
-                {
-                    using (GraphicsPath path = RoundedPath(0, (h - HandleLen) / 2, w, HandleLen, 4))
-                    {
-                        g.FillPath(bg, path);
-                        g.DrawPath(border, path);
-                    }
-                }
-                else
-                {
-                    using (GraphicsPath path = RoundedPath((w - HandleLen) / 2, 0, HandleLen, h, 4))
-                    {
-                        g.FillPath(bg, path);
-                        g.DrawPath(border, path);
-                    }
-                }
-            }
-
-            // 在把手上画最多 2 个迷你动态条（沿把手长度方向填充）
-            List<string> ids = ValidDockMetrics();
-            int n = ids.Count;
-            if (n == 0) return;
-            SysInfoSnapshot s = (_collector != null) ? _collector.Current : null;
-            int len = vertical ? h : w;       // 把手长度方向尺寸（约 120）
-            int center = len / 2;
-            int half = len / 2;               // 每个指标最大可延伸长度（中心点向外的半长）
-            for (int k = 0; k < n; k++)
-            {
-                double r = DockRatio(ids[k], s);
-                if (r < 0) r = 0; if (r > 1) r = 1;
-                Color c = DockColor(ids[k], p);
-                int fl = (int)Math.Round(half * r);
-                if (fl < 0) fl = 0;
-                using (Brush b = new SolidBrush(c))
-                {
-                    if (vertical)
-                    {
-                        // 竖向把手：从中心向两端延伸（上条向上、下条向下）
-                        if (n == 1)
-                            FillRoundedRect(g, b, 0, center - fl, w, fl * 2, 2);
-                        else if (k == 0)
-                            FillRoundedRect(g, b, 0, center - fl, w, fl, 2);   // 上条：向上
-                        else
-                            FillRoundedRect(g, b, 0, center, w, fl, 2);        // 下条：向下
-                    }
-                    else
-                    {
-                        // 横向把手：从中心向两端延伸（左条向左、右条向右）
-                        if (n == 1)
-                            FillRoundedRect(g, b, center - fl, 0, fl * 2, h, 2);
-                        else if (k == 0)
-                            FillRoundedRect(g, b, center - fl, 0, fl, h, 2);   // 左条：向左
-                        else
-                            FillRoundedRect(g, b, center, 0, fl, h, 2);        // 右条：向右
-                    }
-                }
-            }
-        }
 
         private void DrawBar(Graphics g, int x, int y, int bw, Color color, double ratio)
         {
             int barH = _barH;
             int by = y + (RowH - barH) / 2;
             using (Brush slot = new SolidBrush(_p.Slot))
-                FillRoundedRect(g, slot, x, by, bw, barH, 3);
+                GraphicsUtil.FillRoundedRect(g, slot, x, by, bw, barH, 3);
             if (ratio <= 0.01) return;
             if (ratio > 1) ratio = 1;
             int fw = (int)Math.Round(bw * ratio);
@@ -662,7 +791,7 @@ namespace SysInfoDash
             if (fw > bw) fw = bw;
             Color c = (ratio > 0.9) ? _p.Warn : color;
             using (Brush fb = new SolidBrush(c))
-                FillRoundedRect(g, fb, x, by, fw, barH, 3);
+                GraphicsUtil.FillRoundedRect(g, fb, x, by, fw, barH, 3);
         }
 
         private void DrawValue(Graphics g, int y, string value, Brush brush, string mode, Font font)
@@ -709,56 +838,22 @@ namespace SysInfoDash
                 : PanelW - PadX * 2 - LabelW - 4;
         }
 
-        private static string GbText(ulong mb)
-        {
-            if (mb < 1024) return mb.ToString("0") + "MB";
-            return (mb / 1024.0).ToString("0.0") + "GB";
-        }
-
-        private static string MemPair(ulong used, ulong total)
-        {
-            if (total < 1024 && used < 1024)
-                return used.ToString("0") + "/" + total.ToString("0") + "MB";
-            return (used / 1024.0).ToString("0.0") + "/" + (total / 1024.0).ToString("0.0") + "GB";
-        }
-
         private static string GbTextBytes(ulong bytes)
         {
             return (bytes / 1073741824.0).ToString("0.0");
         }
 
-        // 网速格式化：按量级自动选择 B/K/M/G 前缀并自适应小数位，
-        // 避免低速时（<0.05 Mbps）一律显示“0.0”而看起来“数字不变”。
-        // unit 仅决定“比特(b)/字节(B)”体系；具体 K/M/G 前缀自动。
-        private static string FormatSpeed(double bps, string unit)
-        {
-            if (bps < 0) bps = 0;
-            bool asBytes = (unit == "MBps");          // 字节体系；Mbps/GBps 为比特体系
-            double v = asBytes ? bps : bps * 8;        // 字节时为 B/s，比特时为 b/s
-            string[] suf = asBytes
-                ? new[] { "B/s", "KB/s", "MB/s", "GB/s" }
-                : new[] { "b/s", "Kb/s", "Mb/s", "Gb/s" };
-            double div = asBytes ? 1024.0 : 1000.0;
-            int i = 0;
-            while (v >= div && i < suf.Length - 1) { v /= div; i++; }
-            string fmt = (v >= 100.0) ? "0" : (v >= 10.0 ? "0.0" : "0.00");
-            return v.ToString(fmt) + suf[i];
-        }
-
-        private static string FormatBps(double bps)
-        {
-            if (bps >= 1048576.0) return (bps / 1048576.0).ToString("0.0") + "M/s";
-            if (bps >= 1024.0) return (bps / 1024.0).ToString("0") + "K/s";
-            return bps.ToString("0") + "B/s";
-        }
 
         // ---------- 各信息行 ----------
 
         private int DrawCpuRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
         {
             string mode = Mode(AppConfig.ItemCpu);
-            string val = (s != null) ? s.CpuUsage.ToString("0") + "%" : "…";
-            double ratio = (s != null) ? s.CpuUsage / 100.0 : 0;
+            // CpuValid=false 表示采集还没拿到有效的采样间隔，此时显示占位符，
+            // 而不是把“还没量到”画成 0%（那是假的 0，用户会以为程序坏了）
+            bool ok = (s != null && s.CpuValid);
+            string val = ok ? s.CpuUsage.ToString("0") + "%" : "…";
+            double ratio = ok ? s.CpuUsage / 100.0 : 0;
             DrawRowCore(g, y, "CPU", _p.Cpu, ratio, val, mode, text);
             return y + RowH + RowGap;
         }
@@ -793,7 +888,7 @@ namespace SysInfoDash
             double ratio = 0;
             if (s != null && s.MemTotalMB > 0)
             {
-                val = MemPair(s.MemUsedMB, s.MemTotalMB);
+                val = SysFormat.MemPair(s.MemUsedMB, s.MemTotalMB);
                 ratio = s.MemUsedMB / (double)s.MemTotalMB;
             }
             DrawRowCore(g, y, "内存", _p.Mem, ratio, val, mode, text);
@@ -823,7 +918,7 @@ namespace SysInfoDash
             double ratio = 0;
             if (s != null && s.GpuDedTotalMB > 0)
             {
-                val = MemPair(s.GpuDedUsedMB, s.GpuDedTotalMB);
+                val = SysFormat.MemPair(s.GpuDedUsedMB, s.GpuDedTotalMB);
                 ratio = s.GpuDedUsedMB / (double)s.GpuDedTotalMB;
             }
             DrawRowCore(g, y, "显存", _p.GpuMem, ratio, val, mode, text);
@@ -837,7 +932,7 @@ namespace SysInfoDash
             double ratio = 0;
             if (s != null && s.GpuSharedTotalMB > 0)
             {
-                val = MemPair(s.GpuSharedUsedMB, s.GpuSharedTotalMB);
+                val = SysFormat.MemPair(s.GpuSharedUsedMB, s.GpuSharedTotalMB);
                 ratio = s.GpuSharedUsedMB / (double)s.GpuSharedTotalMB;
             }
             DrawRowCore(g, y, "共享", _p.GpuMem, ratio, val, mode, text);
@@ -848,8 +943,8 @@ namespace SysInfoDash
         {
             string mode = Mode(AppConfig.ItemNet);
             string unit = _config.Unit;
-            string down = (s != null) ? FormatSpeed(s.NetDownBps, unit) : "…";
-            string up = (s != null) ? FormatSpeed(s.NetUpBps, unit) : "…";
+            string down = (s != null) ? SysFormat.Speed(s.NetDownBps, unit) : "…";
+            string up = (s != null) ? SysFormat.Speed(s.NetUpBps, unit) : "…";
 
             g.DrawString("网络", _font, text, (float)PadX, (float)(y + _textOffY));
 
@@ -938,7 +1033,7 @@ namespace SysInfoDash
 
             string val = "…";
             if (s != null)
-                val = "读" + FormatBps(s.DiskReadBps) + " 写" + FormatBps(s.DiskWriteBps);
+                val = "读" + SysFormat.Bps(s.DiskReadBps) + " 写" + SysFormat.Bps(s.DiskWriteBps);
             DrawValue(g, y, val, text, AppConfig.ModeBoth, _smallFont);
 
             return y + RowH + RowGap;
@@ -985,6 +1080,9 @@ namespace SysInfoDash
                 _p.ReadLed = Color.FromArgb(129, 199, 132);
                 _p.WriteLed = Color.FromArgb(255, 138, 101);
             }
+            // 背景色必须与主题一致：窗口是无边框自绘，圆角外的像素由 Form 背景填充，
+            // 默认的浅灰 Control 色会在把手/面板四角露出白点（半透明时尤其明显）。
+            this.BackColor = _p.Bg;
         }
 
         // ================= 托盘 =================
@@ -1014,11 +1112,11 @@ namespace SysInfoDash
             else
             {
                 System.Text.StringBuilder b = new System.Text.StringBuilder();
-                b.Append("CPU ").Append(s.CpuUsage.ToString("0")).Append("% ")
+                b.Append("CPU ").Append(s.CpuValid ? s.CpuUsage.ToString("0") : "…").Append("% ")
                   .Append((s.CpuMhz / 1000f).ToString("0.0")).Append("GHz | 内存 ")
-                  .Append(MemPair(s.MemUsedMB, s.MemTotalMB));
+                  .Append(SysFormat.MemPair(s.MemUsedMB, s.MemTotalMB));
                 if (s.NetDownBps >= 1024 || s.NetUpBps >= 1024)
-                    b.Append(" | 网 ").Append(FormatBps(s.NetDownBps)).Append("/").Append(FormatBps(s.NetUpBps));
+                    b.Append(" | 网 ").Append(SysFormat.Bps(s.NetDownBps)).Append("/").Append(SysFormat.Bps(s.NetUpBps));
                 if (s.GpuUsage.HasValue)
                     b.Append(" | GPU ").Append(s.GpuUsage.Value.ToString("0")).Append("%");
                 t = b.ToString();
@@ -1034,7 +1132,7 @@ namespace SysInfoDash
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    using (GraphicsPath p = RoundedPath(1, 1, 30, 30, 7))
+                    using (GraphicsPath p = GraphicsUtil.RoundedPath(1, 1, 30, 30, 7))
                     using (Brush bg = new SolidBrush(Color.FromArgb(31, 34, 39)))
                         g.FillPath(bg, p);
 
@@ -1064,7 +1162,7 @@ namespace SysInfoDash
             if (Visible) Hide();
             else
             {
-                if (_dock == DockState.Free) ResizeToContent();
+                if (_dockCtl.State == DockState.Free) ResizeToContent();
                 Show();
                 TopMost = true;
             }
@@ -1072,17 +1170,17 @@ namespace SysInfoDash
 
         // ================= 右键菜单 =================
 
-        private void BuildMenu()
+        /// <summary>
+        /// 按需构建菜单项（只在第一次打开菜单时执行一次）。
+        /// 之前是在构造函数里建好，20+ 项 + 子菜单要 25ms，白白拖慢启动。
+        /// </summary>
+        private void EnsureMenuBuilt()
         {
-            _menu = new ContextMenuStrip();
+            if (_menuBuilt) return;
+            _menuBuilt = true;
+            if (_menu == null) _menu = new ContextMenuStrip();
             _menu.ShowImageMargin = false;
-            // 关键：ShowImageMargin=false 会让勾选标记没有绘制区域，
-            // 必须开启 ShowCheckMargin 才会预留“勾选列”，否则 √ 永远不显示。
             _menu.ShowCheckMargin = true;
-            _menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
-            {
-                RefreshMenuChecks();
-            };
 
             _miToggle = new ToolStripMenuItem("隐藏到托盘(&H)");
             _miToggle.Click += delegate(object s, EventArgs e) { ToggleWindow(); };
@@ -1165,6 +1263,14 @@ namespace SysInfoDash
             _miUndock.Click += delegate(object s, EventArgs e) { UndockToFree(); };
             _menu.Items.Add(_miUndock);
 
+            ToolStripMenuItem miReset = new ToolStripMenuItem("重置窗口位置(&R)");
+            miReset.Click += delegate(object s, EventArgs e) { ResetWindowPosition(); };
+            _menu.Items.Add(miReset);
+
+            ToolStripMenuItem miClean = new ToolStripMenuItem("清理僵尸进程 / 模型占用(&Z)");
+            miClean.Click += delegate(object s, EventArgs e) { ShowZombieCleaner(); };
+            _menu.Items.Add(miClean);
+
             // ---- 置顶显示 ----
             _miTopMost = new ToolStripMenuItem("置顶显示(&W)");
             _miTopMost.CheckOnClick = true;
@@ -1209,10 +1315,10 @@ namespace SysInfoDash
             _menu.Items.Add(miOpacity);
 
             // ---- 靠边把手显示指标（最多 2 个） ----
-            ToolStripMenuItem miDock = new ToolStripMenuItem("把手显示(&M)");
-            foreach (string id in DockCandidates)
+            ToolStripMenuItem miDock = new ToolStripMenuItem("把手显示（最多 2 项）(&M)");
+            foreach (string id in DockMetrics.Candidates)
             {
-                ToolStripMenuItem mi = new ToolStripMenuItem(DockLabel(id));
+                ToolStripMenuItem mi = new ToolStripMenuItem(DockMetrics.Label(id));
                 mi.CheckOnClick = true;
                 string cid = id;
                 mi.Click += delegate(object s2, EventArgs e2) { ToggleDockMetric(cid, mi); };
@@ -1224,6 +1330,92 @@ namespace SysInfoDash
             ToolStripMenuItem miExit = new ToolStripMenuItem("退出(&X)");
             miExit.Click += delegate(object s, EventArgs e) { ExitApp(); };
             _menu.Items.Add(miExit);
+
+            // 防止菜单/子菜单在窗口靠屏幕边缘时弹出到屏幕之外
+            GuardMenuScreens();
+        }
+
+        // ================= 菜单屏幕边界保护 =================
+
+        private void GuardMenuScreens()
+        {
+            GuardDropDown(_menu);
+        }
+
+        private void GuardDropDown(ToolStripDropDown dd)
+        {
+            dd.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                AdjustDropDownDirection(dd);
+            };            dd.Opened += delegate(object s, EventArgs e) { ClampDropDownToScreen(dd); };
+            foreach (ToolStripItem item in dd.Items)
+            {
+                ToolStripDropDownItem ddi = item as ToolStripDropDownItem;
+                if (ddi != null) GuardDropDown(ddi.DropDown);
+            }
+        }
+
+        // 弹出前按父菜单项与屏幕边界决定展开方向（右/左、下/上）。
+        // 子菜单优先向顶层主菜单的外侧展开，避免盖住主菜单的其它选项。
+        private void AdjustDropDownDirection(ToolStripDropDown dd)
+        {
+            try
+            {
+                ToolStripDropDownItem ownerItem = dd.OwnerItem as ToolStripDropDownItem;
+                if (ownerItem == null || ownerItem.Owner == null) return;   // 顶层菜单交给系统定位
+                Rectangle itemRect = new Rectangle(
+                    ownerItem.Owner.PointToScreen(ownerItem.Bounds.Location), ownerItem.Bounds.Size);
+                Rectangle wa = Screen.FromRectangle(itemRect).WorkingArea;
+                Size pref = dd.PreferredSize;
+                int gap = 2;
+
+                bool rightOk = itemRect.Right + pref.Width + gap <= wa.Right;
+                bool leftOk = itemRect.Left - pref.Width - gap >= wa.Left;
+                bool belowOk = itemRect.Bottom + pref.Height + gap <= wa.Bottom;
+                bool aboveOk = itemRect.Top - pref.Height - gap >= wa.Top;
+
+                // 顶层主菜单显示在屏幕右半边（说明它是向左弹出的）时，子菜单继续向左，
+                // 落在主菜单的另一侧，不会遮挡主菜单条目
+                bool rootOnRight = false;
+                if (_menu != null && _menu.Visible)
+                {
+                    Rectangle rb = _menu.Bounds;
+                    rootOnRight = (rb.Left + rb.Width / 2) > (wa.Left + wa.Width / 2);
+                }
+
+                bool useLeft;
+                if (rootOnRight && leftOk) useLeft = true;
+                else if (!rightOk && leftOk) useLeft = true;
+                else if (!rightOk && !leftOk) useLeft = true;   // 两侧都放不下，选屏幕内空间更宽的一侧
+                else useLeft = false;
+
+                bool useAbove = !belowOk && aboveOk;
+                if (useLeft)
+                    ownerItem.DropDownDirection = useAbove
+                        ? ToolStripDropDownDirection.AboveLeft : ToolStripDropDownDirection.BelowLeft;
+                else
+                    ownerItem.DropDownDirection = useAbove
+                        ? ToolStripDropDownDirection.AboveRight : ToolStripDropDownDirection.BelowRight;
+            }
+            catch (Exception ex) { AppLog.Warn("menu-dropdown", ex); }
+        }
+
+        // 显示后兜底平移：保证整个菜单位于所在屏幕的工作区内
+        private static void ClampDropDownToScreen(ToolStripDropDown dd)
+        {
+            try
+            {
+                Rectangle b = dd.Bounds;
+                if (b.Width <= 0 || b.Height <= 0) return;
+                Rectangle wa = Screen.FromRectangle(b).WorkingArea;
+                int dx = 0, dy = 0;
+                if (b.Right > wa.Right) dx = wa.Right - b.Right;
+                if (b.Left + dx < wa.Left) dx = wa.Left - b.Left;
+                if (b.Bottom > wa.Bottom) dy = wa.Bottom - b.Bottom;
+                if (b.Top + dy < wa.Top) dy = wa.Top - b.Top;
+                if (dx != 0 || dy != 0) dd.Location = new Point(b.Left + dx, b.Top + dy);
+            }
+            catch (Exception ex) { AppLog.Warn("menu-guard", ex); }
         }
 
         private void AddShowItem(ToolStripMenuItem parent, string id, string label)
@@ -1336,8 +1528,8 @@ namespace SysInfoDash
             ComputeLayout();
             if (_font != null) _font.Dispose();
             if (_smallFont != null) _smallFont.Dispose();
-            _font = new Font("Segoe UI", size);
-            _smallFont = new Font("Segoe UI", Math.Max(6f, size * 0.833f));
+            _font = MakeFont(size);
+            _smallFont = MakeFont(Math.Max(6f, size * 0.833f));
             ResizeToContent();
             Invalidate();
             _config.Save();
@@ -1346,24 +1538,33 @@ namespace SysInfoDash
         private void ToggleDockMetric(string id, ToolStripMenuItem mi)
         {
             List<string> list = new List<string>(_config.DockMetrics ?? new string[0]);
+            list.Remove(id);   // 幂等：先移除再决定是否加回
+
             if (mi.Checked)
             {
-                if (!list.Contains(id)) list.Add(id);
+                if (list.Count >= 2)
+                {
+                    // 不静默淘汰最早选择（那会让人误以为“选中了却没有生效”），直接拒绝并提示
+                    mi.Checked = false;
+                    if (_tray != null)
+                        _tray.ShowBalloonTip(1500, "把手显示",
+                            "把手最多显示 2 个指标，请先取消一个再选择。", ToolTipIcon.Info);
+                    return;
+                }
+                list.Add(id);
             }
-            else
-            {
-                list.Remove(id);
-            }
-            while (list.Count > 2) list.RemoveAt(0);   // 最多保留 2 个（超出时移除最早选的）
+
             _config.DockMetrics = list.ToArray();
             _config.Save();
             RefreshMenuChecks();
+            Invalidate();   // 立即重绘把手，不必等下一次刷新
         }
 
         private void RefreshMenuChecks()
         {
+            if (!_menuBuilt) return;   // 菜单还没构建，等 Opening 时统一刷新
             _miToggle.Text = Visible ? "隐藏到托盘(&H)" : "显示窗口(&H)";
-            _miUndock.Enabled = (_dock != DockState.Free);
+            _miUndock.Enabled = (_dockCtl.State != DockState.Free);
             _miAuto.Checked = _config.AutoStart;          // 以配置为准，真实反映用户选择（不依赖注册表回读）
             _miStartHidden.Checked = _config.StartHidden;
             // 不再禁用“隐藏到托盘”：未开启开机启动时也可勾选，勾选时会自动连带开启开机启动
@@ -1416,6 +1617,7 @@ namespace SysInfoDash
 
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "SysInfoDash";
+        private const string TaskName = "SysInfoDash-AutoStart";
 
         // 注册表项内容：当前 exe 路径；若开启“开机启动后隐藏到托盘”，附带 /tray 参数
         private string RunValueTarget
@@ -1428,45 +1630,88 @@ namespace SysInfoDash
             }
         }
 
-        // 判断开机启动是否指向“当前这个 exe”（而非其它副本或旧路径）
+        // 判断开机启动是否已登记（计划任务优先，兼容旧的注册表 Run 项）
         private static bool AutoStartEnabled()
         {
             try
             {
-                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+                ProcessStartInfo psi = new ProcessStartInfo("schtasks.exe", "/Query /TN \"" + TaskName + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
                 {
-                    if (rk == null) return false;
-                    object v = rk.GetValue(RunValueName);
-                    if (v == null) return false;
-                    return v.ToString().IndexOf(Application.ExecutablePath,
-                        StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (p == null) return false;
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    return p.WaitForExit(5000) && p.ExitCode == 0;
                 }
             }
             catch { return false; }
         }
 
-        // 统一登记/撤除开机启动注册表项（依据 _config.AutoStart 与 RunValueTarget）
+        private static void RunHidden(string file, string args)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(file, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(5000);
+                }
+            }
+            catch (Exception ex) { AppLog.Warn("run-command", ex); }
+        }
+
+        // 统一登记/撤除开机启动。程序必须以管理员运行才读得到温度，注册表 Run 项每次登录都会弹 UAC，
+        // 所以改用“登录时 + 最高权限”的计划任务；同时清掉旧的 Run 项，避免出现两个自启入口。
         private void ApplyAutoStartRegistration()
         {
             try
             {
-                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                if (_config.AutoStart)
                 {
-                    if (rk == null) return;
-                    string cur = RunValueTarget;
-                    object existing = rk.GetValue(RunValueName);
-                    if (_config.AutoStart)
+                    if (!AutoStartEnabled())
                     {
-                        if (existing == null || existing.ToString() != cur)
-                            rk.SetValue(RunValueName, cur);
+                        string exe = Application.ExecutablePath;
+                        string arg = _config.StartHidden ? " /tray" : "";
+                        string cmdFile = Path.Combine(Path.GetTempPath(), "sysinfodash-autostart.cmd");
+                        string content =
+                            "@echo off\r\n" +
+                            "schtasks /Create /TN \"" + TaskName + "\" /TR \"\\\"" + exe + "\\\"" + arg +
+                            "\" /SC ONLOGON /RL HIGHEST /F >nul 2>&1\r\n";
+                        File.WriteAllText(cmdFile, content, Encoding.GetEncoding(936));
+                        RunHidden("cmd.exe", "/c \"" + cmdFile + "\"");
+                        try { File.Delete(cmdFile); } catch { }
                     }
-                    else if (existing != null && existing.ToString() == cur)
+                    try
                     {
-                        rk.DeleteValue(RunValueName, false);
+                        using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                        {
+                            if (rk != null) rk.DeleteValue(RunValueName, false);
+                        }
                     }
+                    catch (Exception ex) { AppLog.Warn("autostart", ex); }
+                }
+                else
+                {
+                    RunHidden("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F");
+                    try
+                    {
+                        using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                        {
+                            if (rk != null) rk.DeleteValue(RunValueName, false);
+                        }
+                    }
+                    catch (Exception ex) { AppLog.Warn("autostart", ex); }
                 }
             }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("autostart", ex); }
         }
 
         // 启动自愈：保证注册表里的开机启动项与当前 exe 位置/参数一致。
