@@ -62,9 +62,9 @@ namespace SysInfoDash
             Show[ItemDiskIo] = true;
             Show[ItemCommit] = true;
             Show[ItemUptime] = true;
-            Show[ItemDiskAct] = true;
+            Show[ItemDiskAct] = false;   // 读写灯已经能反映磁盘活动，忙时默认不显示（右键可开）
             Show[ItemGpuPower] = true;
-            Show[ItemCpuFan] = true;
+            Show[ItemCpuFan] = false;    // 多数台式机主板不报 Fan 传感器，读不到就别占一行（右键可开）
             Show[ItemGpuFan] = true;
             Show[ItemNetTotal] = true;
             Show[ItemBattery] = true;
@@ -158,6 +158,14 @@ namespace SysInfoDash
                             c.Show[ItemGpuFan] = legacyFan;
                             c.Show.Remove("fan");
                         }
+
+                        // 一次性迁移（Schema < 2）：v1.2.2 起默认不再显示「CPU风扇」和「磁盘忙时」，
+                        // 老配置里这两项是 true，如果不覆盖，默认值改了也白改。
+                        if ((int)JsonMini.GetNumber(root, "Schema", 0) < 2)
+                        {
+                            c.Show[ItemCpuFan] = false;
+                            c.Show[ItemDiskAct] = false;
+                        }
                     }
                 }
             }
@@ -196,6 +204,7 @@ namespace SysInfoDash
                 sb.Append(",\"DockCollapsed\":").Append(JsonMini.Bool(DockCollapsed));
                 sb.Append(",\"PosX\":").Append(PosX.ToString());
                 sb.Append(",\"PosY\":").Append(PosY.ToString());
+                sb.Append(",\"Schema\":2");   // 配置结构版本：2 = 已迁移到“默认不显示 CPU风扇/磁盘忙时”
                 AppendMap(sb, "Show", Show);
                 AppendStringMap(sb, "Mode", Mode);
                 sb.Append('}');

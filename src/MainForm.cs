@@ -31,7 +31,7 @@ namespace SysInfoDash
         private int LabelW = 56;
         private int BarW = 70;
         private int HandleLen = 120;      // 把手长度
-        private int HandleThick = 10;     // 把手厚度（太薄看不清双指标条，10 更易辨识）
+        private int HandleThick = 14;     // 把手厚度（10 太细，贴到屏幕边缘时几乎看不出来，14 更明显）
         private int DockEdgePx = 14;     // 吸附判定阈值
         private float _s = 1f;           // 字号缩放系数 = FontSize / 9
         private int _barH = 8;           // 条形高度（随字号缩放）
@@ -488,7 +488,7 @@ namespace SysInfoDash
             LabelW = (int)Math.Round(56 * _s);
             BarW = (int)Math.Round(70 * _s);
             HandleLen = (int)Math.Round(120 * _s);
-            HandleThick = (int)Math.Round(10 * _s);
+            HandleThick = (int)Math.Round(14 * _s);
             DockEdgePx = (int)Math.Round(14 * _s);
             _barH = (int)Math.Round(8 * _s);
             _textOffY = (int)Math.Round(3 * _s);
@@ -745,7 +745,23 @@ namespace SysInfoDash
         private void CollapseToHandle()
         {
             _dockCtl.Collapse();
+            RaiseTopMostNow();   // 收成把手的瞬间就提到最前，别等 3 秒轮询，否则刚收起来那一下会“看不见”
             Invalidate();
+        }
+
+        /// <summary>立刻把窗口重新提到置顶（不移动、不改尺寸、不抢焦点）。</summary>
+        private void RaiseTopMostNow()
+        {
+            try
+            {
+                if (_config.TopMost && TopMost)
+                {
+                    _raiseMs = Environment.TickCount;
+                    NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                }
+            }
+            catch (Exception ex) { AppLog.Warn("raise-topmost", ex); }
         }
 
         private void UndockToFree()
@@ -884,8 +900,7 @@ namespace SysInfoDash
             {
                 int hw = Math.Max(1, (int)Math.Round(ClientSize.Width / dpi));
                 int hh = Math.Max(1, (int)Math.Round(ClientSize.Height / dpi));
-                bool vertical = (_dockCtl.Edge == DockEdge.Left || _dockCtl.Edge == DockEdge.Right);
-                HandleRenderer.Draw(g, hw, hh, vertical, p, HandleLen,
+                HandleRenderer.Draw(g, hw, hh, _dockCtl.Edge, p, HandleLen,
                     DockMetrics.Valid(_config), (_collector != null) ? _collector.Current : null);
                 return;
             }

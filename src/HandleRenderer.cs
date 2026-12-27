@@ -119,42 +119,45 @@ namespace SysInfoDash
     /// <summary>
     /// 贴边把手的绘制：底色 + 每项一条独立底轨 + 从中心向两端延伸的彩色动态条。
     /// 纯绘制，不依赖窗口状态（调用方负责传入逻辑像素尺寸）。
+    /// 形状按贴边方向定：贴着屏幕那一侧是直角，朝屏幕里那一侧是圆角，
+    /// 这样把手看起来是“从边缘伸出来的小把手”，不会像一根贴在边框里的细线。
     /// </summary>
     internal static class HandleRenderer
     {
-        public static void Draw(Graphics g, int w, int h, bool vertical, Palette p,
+        public static void Draw(Graphics g, int w, int h, DockEdge edge, Palette p,
                                 int handleLen, List<string> ids, SysInfoSnapshot s)
         {
             if (w < 1) w = 1;
             if (h < 1) h = 1;
 
-            // 把手底：圆角矩形
+            bool vertical = (edge == DockEdge.Left || edge == DockEdge.Right);
+
+            // 直角边：贴屏幕那一侧
+            int squareMask = 0;
+            if (edge == DockEdge.Left) squareMask = 1 | 8;      // TL | BL
+            else if (edge == DockEdge.Right) squareMask = 2 | 4; // TR | BR
+            else if (edge == DockEdge.Top) squareMask = 1 | 2;   // TL | TR
+            else squareMask = 8 | 4;                             // BL | BR
+
+            Rectangle tab = vertical
+                ? new Rectangle(0, (h - handleLen) / 2, w, handleLen)
+                : new Rectangle((w - handleLen) / 2, 0, handleLen, h);
+
             using (Brush bg = new SolidBrush(p.Bg))
-            using (Pen border = new Pen(p.Border))
+            using (Brush lift = new SolidBrush(Color.FromArgb(38, p.Text)))   // 明显比桌面底亮一档，不然贴在屏幕边缘像一条边框
+            using (Pen border = new Pen(Color.FromArgb(135, p.Text)))
+            using (TabPath path = new TabPath(tab, 4, squareMask))
             {
-                if (vertical)
-                {
-                    using (GraphicsPathHolder path = new GraphicsPathHolder(0, (h - handleLen) / 2, w, handleLen, 4))
-                    {
-                        g.FillPath(bg, path.Path);
-                        g.DrawPath(border, path.Path);
-                    }
-                }
-                else
-                {
-                    using (GraphicsPathHolder path = new GraphicsPathHolder((w - handleLen) / 2, 0, handleLen, h, 4))
-                    {
-                        g.FillPath(bg, path.Path);
-                        g.DrawPath(border, path.Path);
-                    }
-                }
+                g.FillPath(bg, path.Path);
+                g.FillPath(lift, path.Path);
+                g.DrawPath(border, path.Path);
             }
 
             int n = (ids == null) ? 0 : ids.Count;
             if (n == 0 || s == null) return;
 
             int len = vertical ? h : w;       // 把手长度方向尺寸（约 120）
-            int thick = vertical ? w : h;     // 把手厚度方向尺寸（约 10）
+            int thick = vertical ? w : h;     // 把手厚度方向尺寸（约 14）
             int center = len / 2;
 
             // 每条指标占一段（单指标时整根把手；双指标时上下/左右各一半，中间留 2px 缝）
@@ -165,17 +168,17 @@ namespace SysInfoDash
             if (areaLen0 < 4 || (n > 1 && areaLen1 < 4)) return;
 
             // 先画轨道（底衬）：即使数值为 0 也能看出把手在工作，不会像“没显示”
-            using (Brush track = new SolidBrush(Color.FromArgb(26, p.Text)))
+            using (Brush track = new SolidBrush(Color.FromArgb(60, p.Text)))
             {
                 if (vertical)
                 {
-                    GraphicsUtil.FillRoundedRect(g, track, 1, areaStart0, thick - 2, areaLen0, 2);
-                    if (n > 1) GraphicsUtil.FillRoundedRect(g, track, 1, areaStart1, thick - 2, areaLen1, 2);
+                    GraphicsUtil.FillRoundedRect(g, track, 3, areaStart0, thick - 6, areaLen0, 2);
+                    if (n > 1) GraphicsUtil.FillRoundedRect(g, track, 3, areaStart1, thick - 6, areaLen1, 2);
                 }
                 else
                 {
-                    GraphicsUtil.FillRoundedRect(g, track, areaStart0, 1, areaLen0, thick - 2, 2);
-                    if (n > 1) GraphicsUtil.FillRoundedRect(g, track, areaStart1, 1, areaLen1, thick - 2, 2);
+                    GraphicsUtil.FillRoundedRect(g, track, areaStart0, 3, areaLen0, thick - 6, 2);
+                    if (n > 1) GraphicsUtil.FillRoundedRect(g, track, areaStart1, 3, areaLen1, thick - 6, 2);
                 }
             }
 
@@ -187,7 +190,7 @@ namespace SysInfoDash
 
                 int segLength = (n == 1 || k == 0) ? areaLen0 : areaLen1;
                 int fl = (int)Math.Round(segLength * r);
-                if (r > 0 && fl < 2) fl = 2;      // 有活动就至少露出 2px，低速也能看出在动
+                if (r > 0 && fl < 4) fl = 4;      // 有活动就至少露出 4px，低速也能看出在动
                 if (fl > segLength) fl = segLength;
 
                 using (Brush b = new SolidBrush(c))
@@ -198,14 +201,14 @@ namespace SysInfoDash
                         {
                             int half = segLength / 2;
                             int f2 = (int)Math.Round(half * r);
-                            if (r > 0 && f2 < 2) f2 = 2;
+                            if (r > 0 && f2 < 4) f2 = 4;
                             if (f2 > half) f2 = half;
-                            GraphicsUtil.FillRoundedRect(g, b, 1, center - f2, thick - 2, f2 * 2, 2);
+                            GraphicsUtil.FillRoundedRect(g, b, 3, center - f2, thick - 6, f2 * 2, 2);
                         }
                         else if (k == 0)
-                            GraphicsUtil.FillRoundedRect(g, b, 1, areaStart0 + segLength - fl, thick - 2, fl, 2);
+                            GraphicsUtil.FillRoundedRect(g, b, 3, areaStart0 + segLength - fl, thick - 6, fl, 2);
                         else
-                            GraphicsUtil.FillRoundedRect(g, b, 1, areaStart1, thick - 2, fl, 2);
+                            GraphicsUtil.FillRoundedRect(g, b, 3, areaStart1, thick - 6, fl, 2);
                     }
                     else
                     {
@@ -213,31 +216,48 @@ namespace SysInfoDash
                         {
                             int half = segLength / 2;
                             int f2 = (int)Math.Round(half * r);
-                            if (r > 0 && f2 < 2) f2 = 2;
+                            if (r > 0 && f2 < 4) f2 = 4;
                             if (f2 > half) f2 = half;
-                            GraphicsUtil.FillRoundedRect(g, b, center - f2, 1, f2 * 2, thick - 2, 2);
+                            GraphicsUtil.FillRoundedRect(g, b, center - f2, 3, f2 * 2, thick - 6, 2);
                         }
                         else if (k == 0)
-                            GraphicsUtil.FillRoundedRect(g, b, areaStart0 + segLength - fl, 1, fl, thick - 2, 2);
+                            GraphicsUtil.FillRoundedRect(g, b, areaStart0 + segLength - fl, 3, fl, thick - 6, 2);
                         else
-                            GraphicsUtil.FillRoundedRect(g, b, areaStart1, 1, fl, thick - 2, 2);
+                            GraphicsUtil.FillRoundedRect(g, b, areaStart1, 3, fl, thick - 6, 2);
                     }
                 }
             }
         }
 
-        /// <summary>把 GraphicsPath 包一层，便于用 using 释放（C# 5 下没有现成的简便写法）。</summary>
-        private sealed class GraphicsPathHolder : IDisposable
+        /// <summary>矩形路径，四个角可分别选择“直角 / 圆角”（C# 5 下自己拼，避免依赖新 API）。</summary>
+        private sealed class TabPath : IDisposable
         {
-            public readonly System.Drawing.Drawing2D.GraphicsPath Path;
-            public GraphicsPathHolder(int x, int y, int w, int h, int r)
+            public readonly System.Drawing.Drawing2D.GraphicsPath Path = new System.Drawing.Drawing2D.GraphicsPath();
+
+            public TabPath(Rectangle rc, int r, int squareMask)
             {
-                Path = GraphicsUtil.RoundedPath(x, y, w, h, r);
+                int w = Math.Max(1, rc.Width), h = Math.Max(1, rc.Height);
+                int l = rc.Left, t = rc.Top;
+                int rad = Math.Min(r, Math.Min(w, h) / 2);
+
+                int rTL = ((squareMask & 1) != 0) ? 0 : rad;
+                int rTR = ((squareMask & 2) != 0) ? 0 : rad;
+                int rBR = ((squareMask & 4) != 0) ? 0 : rad;
+                int rBL = ((squareMask & 8) != 0) ? 0 : rad;
+
+                Path.StartFigure();
+                Path.AddLine(l + rTL, t, l + w - rTR, t);
+                if (rTR > 0) Path.AddArc(l + w - rTR * 2, t, rTR * 2, rTR * 2, 270, 90);
+                Path.AddLine(l + w, t + rTR, l + w, t + h - rBR);
+                if (rBR > 0) Path.AddArc(l + w - rBR * 2, t + h - rBR * 2, rBR * 2, rBR * 2, 0, 90);
+                Path.AddLine(l + w - rBR, t + h, l + rBL, t + h);
+                if (rBL > 0) Path.AddArc(l, t + h - rBL * 2, rBL * 2, rBL * 2, 90, 90);
+                Path.AddLine(l, t + h - rBL, l, t + rTL);
+                if (rTL > 0) Path.AddArc(l, t, rTL * 2, rTL * 2, 180, 90);
+                Path.CloseFigure();
             }
-            public void Dispose()
-            {
-                if (Path != null) Path.Dispose();
-            }
+
+            public void Dispose() { Path.Dispose(); }
         }
     }
 }
