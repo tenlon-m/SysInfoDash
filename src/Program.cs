@@ -77,11 +77,24 @@ namespace SysInfoDash
                 }
             }
 
-            // 提权重启时，上一次的实例刚退出，稍等再抢单实例互斥体，避免误判“已在运行”
-            if (elevatedRetry) Thread.Sleep(700);
-
+            // 提权重启时，上一次（未提权）的实例刚退出，要稍等它把互斥体放掉，否则会误判“已在运行”
+            // 而不显示窗口。这里改成每 25ms 轮询抢一次（通常 25~50ms 就成功），
+            // 不再固定死等 700ms —— 那是提权重启路径上前 700ms 启动延迟的全部来源。
             bool createdNew;
             _mutex = new Mutex(true, "SysInfoDash_SingleInstance", out createdNew);
+            if (!createdNew && elevatedRetry)
+            {
+                try { _mutex.Close(); } catch { }
+                Stopwatch waitSw = Stopwatch.StartNew();
+                while (true)
+                {
+                    Thread.Sleep(25);
+                    _mutex = new Mutex(true, "SysInfoDash_SingleInstance", out createdNew);
+                    if (createdNew) break;
+                    try { _mutex.Close(); } catch { }
+                    if (waitSw.ElapsedMilliseconds > 1500) break;   // 真的已有实例在跑
+                }
+            }
             if (!createdNew)
             {
                 // 已经有实例在跑：不再弹“已经在运行”对话框，而是把它叫到前面来。

@@ -536,8 +536,14 @@ namespace SysInfoDash
             catch (Exception ex) { AppLog.Warn("ensure-visible", ex); }
         }
 
-        // 打开"清理僵尸进程"面板（只列候选，需人工勾选并二次确认，不会自动结束进程）
+        // 打开清理面板：0=大模型占用页（显存/内存），1=僵尸进程页。
+        // 只列候选 + 人工勾选 + 二次确认，绝不自动结束进程。
         private void ShowZombieCleaner()
+        {
+            ShowZombieCleaner(0);
+        }
+
+        private void ShowZombieCleaner(int page)
         {
             try
             {
@@ -545,10 +551,12 @@ namespace SysInfoDash
                 {
                     if (!_cleaner.Visible) _cleaner.Show();
                     _cleaner.Activate();
+                    _cleaner.SelectPage(page);
                     return;
                 }
                 _cleaner = new ZombieCleanerForm();
                 _cleaner.Show();
+                _cleaner.SelectPage(page);
             }
             catch (Exception ex) { AppLog.Warn("zombie-cleaner", ex); }
         }
@@ -1267,9 +1275,14 @@ namespace SysInfoDash
             miReset.Click += delegate(object s, EventArgs e) { ResetWindowPosition(); };
             _menu.Items.Add(miReset);
 
-            ToolStripMenuItem miClean = new ToolStripMenuItem("清理僵尸进程 / 模型占用(&Z)");
+            ToolStripMenuItem miClean = new ToolStripMenuItem("大模型占用清理（显存 / 内存）(&Z)");
             miClean.Click += delegate(object s, EventArgs e) { ShowZombieCleaner(); };
             _menu.Items.Add(miClean);
+
+            // 进程清理是附带功能，单独给个入口，免得想结束时找不到
+            ToolStripMenuItem miProc = new ToolStripMenuItem("清理僵尸进程(&K)");
+            miProc.Click += delegate(object s, EventArgs e) { ShowZombieCleaner(1); };
+            _menu.Items.Add(miProc);
 
             // ---- 置顶显示 ----
             _miTopMost = new ToolStripMenuItem("置顶显示(&W)");

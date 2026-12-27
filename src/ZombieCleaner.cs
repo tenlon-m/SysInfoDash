@@ -29,6 +29,11 @@ namespace SysInfoDash
         private readonly Label _mstatus;
         private readonly Button _btnMRefresh;
         private readonly Button _btnUnload;
+        private readonly Button _btnUnloadAll;
+        private readonly ComboBox _mfilter;
+        private List<OllamaClient.LoadedModel> _models = new List<OllamaClient.LoadedModel>();
+        private string _mErr;
+        private bool _procScanned;
 
         private readonly TabControl _tabs;
 
@@ -68,7 +73,7 @@ namespace SysInfoDash
 
         internal ZombieCleanerForm()
         {
-            Text = "清理僵尸进程 / 模型占用";
+            Text = "大模型占用清理（显存 / 内存） / 僵尸进程";
             FormBorderStyle = FormBorderStyle.SizableToolWindow;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(900, 520);
@@ -184,21 +189,39 @@ namespace SysInfoDash
             tabProc.Controls.Add(bottom);
             tabProc.Controls.Add(header);
 
-            // ======================= Tab2：模型占用 =======================
-            TabPage tabModel = new TabPage("模型占用（大模型）");
+            // ======================= Tab1：大模型占用（显存 / 内存） =======================
+            TabPage tabModel = new TabPage("大模型占用（显存 / 内存）");
 
             Panel mHeader = new Panel();
             mHeader.Dock = DockStyle.Top;
-            mHeader.Height = 76;
+            mHeader.Height = 84;
 
             Label mTip = new Label();
-            mTip.Dock = DockStyle.Fill;
-            mTip.Padding = new Padding(12, 10, 12, 8);
-            mTip.Text = "列出 ollama 仍加载在内存 / 显存里的模型。「卸载选中模型」让 ollama 自己释放权重，" +
-                        "不会结束进程；下次提问会自动重新加载（首次响应慢几秒）。";
+            mTip.Dock = DockStyle.Top;
+            mTip.Height = 58;
+            mTip.Padding = new Padding(12, 8, 12, 4);
+            mTip.Text = "不用本地大模型时，这里把仍然占着显存 / 内存的模型权重卸掉：走 ollama 官方卸载接口，不结束任何进程。" +
+                        "「显存 MB」与「内存 MB」分列统计，底部汇总个数与容量；卸载后显存立刻回落，下次提问会自动重新加载（首次响应慢几秒）。";
             mTip.ForeColor = Color.FromArgb(80, 80, 80);
 
+            Label mFltLabel = new Label();
+            mFltLabel.AutoSize = true;
+            mFltLabel.Location = new Point(12, 64);
+            mFltLabel.Text = "显示：";
+
+            _mfilter = new ComboBox();
+            _mfilter.DropDownStyle = ComboBoxStyle.DropDownList;
+            _mfilter.Location = new Point(54, 60);
+            _mfilter.Width = 150;
+            _mfilter.Items.Add("全部模型");
+            _mfilter.Items.Add("只看占显存的");
+            _mfilter.Items.Add("只看占内存的");
+            _mfilter.SelectedIndex = 0;
+            _mfilter.SelectedIndexChanged += delegate(object s, EventArgs e) { RefreshModelList(); };
+
             mHeader.Controls.Add(mTip);
+            mHeader.Controls.Add(mFltLabel);
+            mHeader.Controls.Add(_mfilter);
 
             _mlist = new ListView();
             _mlist.Dock = DockStyle.Fill;
@@ -206,12 +229,15 @@ namespace SysInfoDash
             _mlist.CheckBoxes = true;
             _mlist.FullRowSelect = true;
             _mlist.HideSelection = false;
-            _mlist.Columns.Add("模型", 230);
-            _mlist.Columns.Add("参数", 80, HorizontalAlignment.Right);
-            _mlist.Columns.Add("量化", 90);
-            _mlist.Columns.Add("占用 MB", 100, HorizontalAlignment.Right);
-            _mlist.Columns.Add("其中显存 MB", 110, HorizontalAlignment.Right);
-            _mlist.Columns.Add("状态", 250);
+            _mlist.ShowItemToolTips = true;
+            _mlist.Columns.Add("模型", 195);
+            _mlist.Columns.Add("参数", 70, HorizontalAlignment.Right);
+            _mlist.Columns.Add("量化", 78);
+            _mlist.Columns.Add("显存 MB", 82, HorizontalAlignment.Right);
+            _mlist.Columns.Add("内存 MB", 82, HorizontalAlignment.Right);
+            _mlist.Columns.Add("合计 MB", 82, HorizontalAlignment.Right);
+            _mlist.Columns.Add("位置", 92);
+            _mlist.Columns.Add("到期", 145);
 
             Panel mBottom = new Panel();
             mBottom.Dock = DockStyle.Bottom;
@@ -231,10 +257,16 @@ namespace SysInfoDash
             _btnMRefresh.Click += delegate(object s, EventArgs e) { ScanModels(); };
 
             _btnUnload = new Button();
-            _btnUnload.Text = "卸载选中模型(&U)";
-            _btnUnload.Size = new Size(150, 30);
-            _btnUnload.Margin = new Padding(4, 11, 10, 0);
+            _btnUnload.Text = "卸载选中(&U)";
+            _btnUnload.Size = new Size(120, 30);
+            _btnUnload.Margin = new Padding(4, 11, 4, 0);
             _btnUnload.Click += delegate(object s, EventArgs e) { UnloadSelected(); };
+
+            _btnUnloadAll = new Button();
+            _btnUnloadAll.Text = "全部卸载(&A)";
+            _btnUnloadAll.Size = new Size(120, 30);
+            _btnUnloadAll.Margin = new Padding(4, 11, 10, 0);
+            _btnUnloadAll.Click += delegate(object s, EventArgs e) { UnloadAll(); };
 
             FlowLayoutPanel mBtnBar = new FlowLayoutPanel();
             mBtnBar.Dock = DockStyle.Right;
@@ -244,6 +276,7 @@ namespace SysInfoDash
             mBtnBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             mBtnBar.Controls.Add(_btnMRefresh);
             mBtnBar.Controls.Add(_btnUnload);
+            mBtnBar.Controls.Add(_btnUnloadAll);
 
             mBottom.Controls.Add(_mstatus);
             mBottom.Controls.Add(mBtnBar);
@@ -252,16 +285,19 @@ namespace SysInfoDash
             tabModel.Controls.Add(mBottom);
             tabModel.Controls.Add(mHeader);
 
-            _tabs.TabPages.Add(tabProc);
+            // 模型页放第一页：这个窗口的主用途是“不用大模型时把显存 / 内存里的权重卸掉”，
+            // 进程清理是附带功能。
             _tabs.TabPages.Add(tabModel);
+            _tabs.TabPages.Add(tabProc);
             _tabs.SelectedIndexChanged += delegate(object s, EventArgs e)
             {
-                if (_tabs.SelectedIndex == 1) ScanModels();
+                // 进程扫描要 500ms 采样，切到进程页才做，别拖慢窗口首帧
+                if (_tabs.SelectedIndex == 1 && !_procScanned) Scan();
             };
             Controls.Add(_tabs);
         }
 
-        // 扫描放到窗口显示之后：进程枚举要 500ms 采样间隔、模型页要发 HTTP，
+        // 扫描放到窗口显示之后：模型页要发 HTTP、进程页要 500ms 采样间隔，
         // 放在构造函数里会让窗口迟迟不出现。
         protected override void OnShown(EventArgs e)
         {
@@ -271,14 +307,25 @@ namespace SysInfoDash
 
         private void InitialScan()
         {
-            Scan();
-            if (_tabs.SelectedIndex != 1) ScanModels();
+            ScanModels();
+        }
+
+        /// <summary>由主程序菜单指定打开哪一页：0 = 大模型占用，1 = 僵尸进程。</summary>
+        internal void SelectPage(int page)
+        {
+            try
+            {
+                if (page == 1 && _tabs.TabPages.Count > 1) _tabs.SelectedIndex = 1;
+                else if (_tabs.TabPages.Count > 0) _tabs.SelectedIndex = 0;
+            }
+            catch { }
         }
 
         // ==================== 进程：扫描 ====================
 
         private void Scan()
         {
+            _procScanned = true;
             _status.Text = "正在扫描…";
             Cursor = Cursors.WaitCursor;
 
@@ -506,68 +553,105 @@ namespace SysInfoDash
             _status.Text = text;
         }
 
-        // ==================== 模型：扫描 / 卸载 ====================
+        // ==================== 模型：扫描 / 筛选 / 卸载 ====================
 
+        // 只在真正需要查询服务时才发请求。筛选切换只重绘列表（走缓存），不重扫。
         private void ScanModels()
         {
+            _mstatus.Text = "正在查询 " + OllamaClient.BaseUrl + " …";   // 先定文案，再刷列表，避免残留“正在查询…”
             _mlist.Items.Clear();
-            _mstatus.Text = "正在查询 " + OllamaClient.BaseUrl + " …";
             Cursor = Cursors.WaitCursor;
 
             string err;
-            List<OllamaClient.LoadedModel> models = OllamaClient.ListLoaded(out err, 1200);
-            if (err != null)
+            try { _models = OllamaClient.ListLoaded(out err, 1500); }
+            catch (Exception ex) { _models = new List<OllamaClient.LoadedModel>(); err = "查询失败：" + ex.Message; }
+            _mErr = err;
+            Cursor = Cursors.Default;
+
+            RefreshModelList();
+        }
+
+        // 把 _models 渲染到列表，并算“显存中几个 / 内存中几个 / 合计几 MB”。
+        // 汇总永远按全部模型统计，不受筛选影响 —— 用户要的是真实数量，不是当前显示行数。
+        private void RefreshModelList()
+        {
+            _mlist.Items.Clear();
+
+            if (_mErr != null)
             {
-                _mstatus.Text = err;
-                AddMInfoRow(err);
-                Cursor = Cursors.Default;
+                _mstatus.Text = _mErr;
+                AddMInfoRow(_mErr);
                 return;
             }
 
-            double totalMB = 0, totalVram = 0;
-            foreach (OllamaClient.LoadedModel m in models)
-            {
-                totalMB += m.SizeMB;
-                totalVram += m.VramMB;
+            int filter = _mfilter == null ? 0 : _mfilter.SelectedIndex;
 
-                string state;
-                if (m.Expires == DateTime.MinValue) state = "常驻（到期时间未知）";
-                else if (m.Expires.Year >= DateTime.Now.Year + 1) state = "常驻不释放（keep_alive 设得很大）";
-                else if (m.Expires <= DateTime.Now) state = "即将释放（" + m.Expires.ToString("HH:mm:ss") + "）";
-                else state = "闲置计时中（" + m.Expires.ToString("MM-dd HH:mm") + " 后释放）";
+            int nVram = 0, nMem = 0;
+            double totVram = 0, totMem = 0, totAll = 0;
+
+            foreach (OllamaClient.LoadedModel m in _models)
+            {
+                double vram = m.VramMB;
+                double mem = m.SizeMB - m.VramMB;
+                if (mem < 0) mem = 0;
+                bool hasVram = vram >= 0.5;
+                bool hasMem = mem >= 0.5;
+
+                totAll += m.SizeMB;
+                if (hasVram) { nVram++; totVram += vram; }
+                if (hasMem) { nMem++; totMem += mem; }
+
+                if (filter == 1 && !hasVram) continue;
+                if (filter == 2 && !hasMem) continue;
+
+                string place;
+                if (hasVram && hasMem) place = "显存+内存";
+                else if (hasVram) place = "全部在显存";
+                else place = "纯内存";
 
                 ListViewItem it = new ListViewItem(m.Name);
                 it.SubItems.Add(String.IsNullOrEmpty(m.Param) ? "-" : m.Param);
                 it.SubItems.Add(String.IsNullOrEmpty(m.Quant) ? "-" : m.Quant);
+                it.SubItems.Add(((long)Math.Round(vram)).ToString());
+                it.SubItems.Add(((long)Math.Round(mem)).ToString());
                 it.SubItems.Add(((long)Math.Round(m.SizeMB)).ToString());
-                it.SubItems.Add(((long)Math.Round(m.VramMB)).ToString());
-                it.SubItems.Add(state);
+                it.SubItems.Add(place);
+                it.SubItems.Add(ExpireText(m.Expires));
                 it.Tag = m.Name;
                 it.Checked = false;
-                it.ForeColor = Color.FromArgb(70, 70, 70);
+                it.ForeColor = Color.FromArgb(40, 40, 40);
                 _mlist.Items.Add(it);
             }
 
-            if (models.Count == 0)
+            if (_models.Count == 0)
             {
-                _mstatus.Text = "ollama 正在运行，但当前没有已加载的模型（内存 / 显存占用为 0）。";
-                AddMInfoRow("没有已加载的模型，内存 / 显存已被释放");
+                _mstatus.Text = "当前没有已加载的模型：显存中 0 个、内存中 0 个，占用 0 MB（无需清理）";
+                AddMInfoRow("没有已加载的模型，显存 / 内存里没有模型权重占用");
+                return;
             }
-            else
-            {
-                _mstatus.Text = "已加载 " + models.Count + " 个模型，合计 " + ((long)Math.Round(totalMB))
-                    + " MB（其中显存 " + ((long)Math.Round(totalVram)) + " MB）";
-            }
-            Cursor = Cursors.Default;
+
+            string tail = filter == 0 ? "" : "（筛选后显示 " + _mlist.Items.Count + " 行）";
+            _mstatus.Text = "显存中 " + nVram + " 个 " + ((long)Math.Round(totVram)) + " MB · 内存中 "
+                + nMem + " 个 " + ((long)Math.Round(totMem)) + " MB · 共 " + _models.Count + " 个模型 "
+                + ((long)Math.Round(totAll)) + " MB" + tail;
+
+            if (filter != 0 && _mlist.Items.Count == 0)
+                AddMInfoRow(filter == 1 ? "当前没有模型占用显存（模型都在内存里）" : "当前没有模型占用内存（模型都在显存里）");
         }
 
+        private static string ExpireText(DateTime expires)
+        {
+            if (expires == DateTime.MinValue) return "到期未知";
+            if (expires.Year >= DateTime.Now.Year + 1) return "常驻不释放";
+            if (expires <= DateTime.Now) return "即将释放";
+            return expires.ToString("HH:mm") + " 自动释放";
+        }
+
+        // 提示行：占满 8 列（末列放说明），Tag=null 因此不参与卸载
         private void AddMInfoRow(string text)
         {
             ListViewItem info = new ListViewItem("—");
-            info.SubItems.Add("-");
-            info.SubItems.Add("-");
-            info.SubItems.Add("-");
-            info.SubItems.Add("-");
+            for (int i = 0; i < 6; i++) info.SubItems.Add("-");
             info.SubItems.Add(text);
             info.Tag = null;
             info.ForeColor = Color.FromArgb(120, 120, 120);
@@ -580,19 +664,56 @@ namespace SysInfoDash
             foreach (ListViewItem it in _mlist.Items)
             {
                 if (it.Tag == null || !it.Checked) continue;
-                names.Add((string)it.Tag);
+                string name = (string)it.Tag;
+                if (!names.Contains(name)) names.Add(name);
             }
             if (names.Count == 0)
             {
-                MessageBox.Show("请先勾选要卸载的模型。", "卸载模型",
+                MessageBox.Show("请先勾选要卸载的模型（列表左侧复选框）。", "卸载模型",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            UnloadModels(names);
+        }
 
-            string brief = string.Join("、", names.ToArray());
+        private void UnloadAll()
+        {
+            if (_mErr != null) return;
+            List<string> names = new List<string>();
+            foreach (OllamaClient.LoadedModel m in _models)
+                if (!names.Contains(m.Name)) names.Add(m.Name);
+            if (names.Count == 0)
+            {
+                MessageBox.Show("当前没有已加载的模型，无需卸载。", "卸载模型",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            UnloadModels(names);
+        }
+
+        private void UnloadModels(List<string> names)
+        {
+            // 先按“显存 / 内存”分别统计这次要释放多少，确认框和结果框都给真实数字
+            int nVram = 0, nMem = 0;
+            double vramMB = 0, memMB = 0;
+            foreach (OllamaClient.LoadedModel m in _models)
+            {
+                if (!names.Contains(m.Name)) continue;
+                double vram = m.VramMB;
+                double mem = m.SizeMB - m.VramMB;
+                if (mem < 0) mem = 0;
+                if (vram >= 0.5) { nVram++; vramMB += vram; }
+                if (mem >= 0.5) { nMem++; memMB += mem; }
+            }
+
+            string brief = names.Count <= 5 ? string.Join("、", names.ToArray())
+                : string.Join("、", names.GetRange(0, 5).ToArray()) + " 等 " + names.Count + " 个";
             DialogResult dr = MessageBox.Show(
-                "将让 ollama 卸载以下模型、释放它们占用的内存 / 显存：\r\n\r\n" + brief +
-                "\r\n\r\n不会结束 ollama 进程；下次提问时会自动重新加载（首次响应会慢几秒）。是否继续？",
+                "将让 ollama 卸载以下模型：\r\n\r\n" + brief +
+                "\r\n\r\n涉及：占显存 " + nVram + " 个（约 " + ((long)Math.Round(vramMB)) + " MB）、占内存 "
+                + nMem + " 个（约 " + ((long)Math.Round(memMB)) + " MB）。" +
+                "\r\n\r\n只释放模型权重，不结束 ollama / llama-server 进程；" +
+                "下次提问会自动重新加载（首次响应慢几秒）。是否继续？",
                 "确认卸载模型", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
             if (dr != DialogResult.Yes) return;
 
@@ -602,7 +723,7 @@ namespace SysInfoDash
             foreach (string name in names)
             {
                 string err;
-                if (OllamaClient.Unload(name, out err, 15000)) ok++;
+                if (OllamaClient.Unload(name, out err, 20000)) ok++;
                 else
                 {
                     fail++;
@@ -612,9 +733,22 @@ namespace SysInfoDash
             }
             Cursor = Cursors.Default;
 
-            ScanModels();
+            ScanModels();   // 重新查询，拿到释放后的真实占用
+
+            int nV2 = 0, nM2 = 0;
+            double v2 = 0, m2 = 0;
+            foreach (OllamaClient.LoadedModel m in _models)
+            {
+                double vram = m.VramMB;
+                double mem = m.SizeMB - m.VramMB;
+                if (mem < 0) mem = 0;
+                if (vram >= 0.5) { nV2++; v2 += vram; }
+                if (mem >= 0.5) { nM2++; m2 += mem; }
+            }
+
             MessageBox.Show("已卸载 " + ok + " 个模型" + (fail > 0 ? "，" + fail + " 个失败（" + lastErr + "）" : "")
-                + "。\r\n可切到「进程」页点“重新扫描”查看释放后的内存占用。",
+                + "。\r\n当前剩余：显存中 " + nV2 + " 个 " + ((long)Math.Round(v2)) + " MB、内存中 "
+                + nM2 + " 个 " + ((long)Math.Round(m2)) + " MB。",
                 "卸载模型", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 

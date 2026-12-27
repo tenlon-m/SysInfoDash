@@ -1,6 +1,8 @@
 # SysInfoDash — 轻量实时系统信息桌面小窗
 
-Windows 桌面悬浮窗系统监控工具（C# WinForms，主程序单文件 exe；温度传感器使用同目录的 LibreHardwareMonitor 运行库）。窗口仅约 268px 宽（字号 8 时 238px），常驻内存约 120MB（工作集，其中绝大部分是 .NET / WinForms 运行库与性能计数器），**从进程启动到窗口出现约 0.10 秒**，可吸附到屏幕边缘、可贴边隐藏成把手、可置顶 / 半透明 / 鼠标穿透，是理想的“桌面挂件”。
+**当前版本：v1.1.0**
+
+Windows 桌面悬浮窗系统监控工具（C# WinForms，主程序单文件 exe；温度传感器使用同目录的 LibreHardwareMonitor 运行库）。窗口仅约 268px 宽（字号 8 时 238px），常驻内存约 120MB（工作集，其中绝大部分是 .NET / WinForms 运行库与性能计数器），**从进程启动到窗口出现约 0.04~0.10 秒**，可吸附到屏幕边缘、可贴边隐藏成把手、可置顶 / 半透明 / 鼠标穿透，是理想的“桌面挂件”。
 
 ## 功能一览
 
@@ -18,9 +20,15 @@ Windows 桌面悬浮窗系统监控工具（C# WinForms，主程序单文件 exe
 - **鼠标穿透**：开启后窗口照常显示，但点击穿透到下层窗口（桌面挂件模式）
 - **字号**：`6 ~ 12` 七档，窗口整体随字号缩放
 - **托盘**：关闭窗口仅最小化到托盘；托盘图标右键可恢复 / 退出；**悬浮托盘图标显示实时系统信息摘要**
-- **僵尸进程清理 / 模型占用**：右键菜单「清理僵尸进程 / 模型占用」打开独立窗口，分两个页签。
-  - **进程页**：新增「类型」列（`显存` / `内存` / `显存+内存`），顶部「只看：全部类型 / 有显存占用 / 仅内存占用」可按类型过滤；按「无响应 / 显存占用高 / 高内存空转」列出候选并说明扫描总数；默认只勾选真正无响应的进程，其余需人工判断；可勾「显示全部进程」查看全部（含系统进程，不可结束）；切换勾选与过滤**不重新扫描**。结束前二次确认，永不自动清理。
-  - **模型占用页**：直接读 `ollama` 的 `/api/ps`，列出仍加载在内存 / 显存里的模型（参数、量化、占用 MB、其中显存 MB、到期状态），可勾选后「卸载选中模型」——通过 `POST /api/generate {keep_alive:0}` 让服务端自己释放权重，**不结束进程**，下次提问自动重载（首次响应慢几秒）。ollama / llama-server 等模型服务进程在进程页统一标为「本地模型服务（去模型页卸载，勿结束）」且不可结束。
+- **大模型占用清理（显存 / 内存）**：右键菜单「大模型占用清理（显存 / 内存）」打开清理窗口，**模型页在第一页**（这个功能的主用途就是“不用大模型时把权重卸掉，别白占显存 / 内存”）。
+  - 单列表 8 列：模型 / 参数 / 量化 / **显存 MB** / **内存 MB** / 合计 MB / 位置（`全部在显存` / `显存+内存` / `纯内存`）/ 到期（`11:01 自动释放` / `常驻不释放` / `到期未知` / `即将释放`）。
+  - 顶部「显示：全部模型 / 只看占显存的 / 只看占内存的」只重绘列表、**不重新扫描服务**。
+  - 底部实时汇总：`显存中 N 个 X MB · 内存中 M 个 Y MB · 共 K 个模型 Z MB`（始终按全部已加载模型统计，不受筛选影响）。
+  - 按钮：`刷新` / `卸载选中` / `全部卸载`；卸载前二次确认会写明“占显存 n 个（约 X MB）、占内存 m 个（约 Y MB）”，卸载后报告“当前剩余：显存中 … / 内存中 …”。
+  - 卸载通过 `POST /api/generate {keep_alive:0}` 让 ollama 自己释放权重，**不结束 ollama / llama-server 进程**，下次提问自动重载（首次响应慢几秒）。
+- **僵尸进程清理**：右键菜单「清理僵尸进程」直接打开同一窗口的进程页。
+  - 「类型」列（`显存` / `内存` / `显存+内存`），顶部「只看：全部类型 / 有显存占用 / 仅内存占用」按类型过滤；按「无响应 / 显存占用高 / 高内存空转」列出候选并说明扫描总数；默认只勾选真正无响应的进程，其余需人工判断；可勾「显示全部进程」查看全部（含系统进程，不可结束）；切换勾选与过滤**不重新扫描**。结束前二次确认，永不自动清理。
+  - ollama / llama-server / LM Studio 等模型服务进程统一标为「本地模型服务（去模型页卸载，勿结束）」且不可结束。
 - **开机自启**：以管理员权限登记为「登录时 + 最高权限」计划任务 `SysInfoDash-AutoStart`（开机不弹 UAC）；可选「开机启动后隐藏到托盘」
 - **管理员权限**：启动时自动以管理员身份重启自身；UAC 取消即不启动（读 CPU 温度必须有内核驱动权限）
 - 单实例运行（再次启动会唤醒已有窗口）、诊断日志 `%APPDATA%\SysInfoDash\diagnose.log`、全局异常日志 `error.log`
@@ -45,14 +53,15 @@ Windows 桌面悬浮窗系统监控工具（C# WinForms，主程序单文件 exe
 | `src\GraphicsUtil.cs` | 圆角矩形等绘制工具 |
 | `src\Config.cs` | 配置持久化（JSON，写入 `%APPDATA%\SysInfoDash\config.json`，原子写） |
 | `src\JsonMini.cs` | 极简 JSON 读写（替掉 `System.Web.Extensions`，省一个程序集加载与反射开销） |
-| `src\OllamaClient.cs` | 极简 ollama 客户端：`/api/ps` 列出已加载模型、`/api/generate {keep_alive:0}` 卸载模型（不结束进程） |
+| `src\OllamaClient.cs` | 极简 ollama 客户端：`/api/ps` 列出已加载模型、`/api/generate {keep_alive:0}` 卸载模型（不结束进程）；解析 `OLLAMA_HOST`（`0.0.0.0` / `[::]` / 空 / `localhost` 规范为 `127.0.0.1`，缺端口补 11434），连不上再回退 `127.0.0.1:11434` 试一次 |
+| `src\Version.cs` | 版本号（`1.1.0`），同时写入 exe 文件属性 |
 | `src\AppLog.cs` | 诊断日志（`%APPDATA%\SysInfoDash\diagnose.log`，同标签 60 秒限流，>512KB 轮转） |
 | `src\GpuCapacityCache.cs` | 显存容量缓存（按显卡指纹失效，避免每次启动跑 dxdiag） |
 | `src\NativeMethods.cs` | P/Invoke（DPI、内存、窗口消息等） |
 | `*.dll`（根目录） | LibreHardwareMonitor 库与其依赖，运行必需，随 exe 一起分发 |
 | `app.manifest` | dpiAware / PerMonitorV2 清单（编译时嵌入 exe） |
 | `icon.ico` | 程序图标 |
-| `tools\` | 构建依赖与自检工具：`LibreHardwareMonitor\`（传感器库来源）、`make-icon.ps1`（重新生成 `icon.ico`）、`preview\`（离屏渲染回归）、`cfgtest\`（配置读写自检） |
+| `tools\` | 构建依赖与自检工具：`LibreHardwareMonitor\`（传感器库来源）、`make-icon.ps1`（重新生成 `icon.ico`）、`preview\`（离屏渲染回归）、`cfgtest\`（配置读写自检）、`zombie\`（进程页回归）、`modeltest\`（大模型清理页回归）、`cpuprobe\`（CPU 采样回归） |
 
 ## 构建
 
@@ -110,7 +119,7 @@ Stop-Process -Name SysInfoDash -Force
 ## 实现要点
 
 - **DPI 缩放**：进程声明 PerMonitorV2（manifest + 运行时 `SetProcessDpiAwarenessContext` 双重保险），窗口按物理像素布局（`AutoScaleMode.None`）；自绘 Graphics 为 96dpi 逻辑坐标系，绘制前 `ScaleTransform` 映射。字体用 **Pixel 单位**创建，避免高 DPI 下“点值 + 缩放”双重放大；收到 `WM_DPICHANGED` 时重算布局与贴边矩形。
-- **显存数据**（兼容核显 / 独显）：当前使用取 WDDM 性能计数器 `GPU Adapter Memory` 的 `Dedicated Usage / Shared Usage`；总量按注册表 `HardwareInformation.qwMemorySize` → WMI `AdapterRAM` → `dxdiag /t` 解析 → 估算逐级降级，结果按「显卡指纹」缓存到 `gpu-capacity.json`，指纹（`DeviceDesc` / `DriverDesc` / `AdapterString`）变了才重算；GPU 利用率 NVIDIA 用 `nvidia-smi`，其他用 `GPU Engine` 计数器按 luid 分组取最大；GPU 温度仅 NVIDIA 独显有。
+- **显存数据**（兼容核显 / 独显）：当前使用取 WDDM 性能计数器 `GPU Adapter Memory` 的 `Dedicated Usage / Shared Usage`；总量按注册表 `HardwareInformation.qwMemorySize` → WMI `AdapterRAM` → `dxdiag /t` 解析 → 估算逐级降级，**dxdiag 只在它的值更大时才采用**（dxdiag 报的专用显存常比注册表略小，若直接覆盖会把 32760MB 的卡写成 32367MB，并被缓存长期生效），结果按「显卡指纹」缓存到 `gpu-capacity.json`，指纹（`DeviceDesc` / `DriverDesc` / `AdapterString`）变了才重算；GPU 利用率 NVIDIA 用 `nvidia-smi`，其他用 `GPU Engine` 计数器按 luid 分组取最大；GPU 温度仅 NVIDIA 独显有。
 - **CPU 温度**：进程内直接调用 LibreHardwareMonitor 库（`Computer` 只开 CPU/GPU/主板），读 MSR/EC 得到真实封装温度，按 `CPU Package` → `Core Max` → `Core Average` → 主板 `CPU Core` 优先级取值；**不使用 WMI ACPI 热区**（多数主板上该值恒定，实测空闲 8% 与满载 80% 完全相同）。读不到时显示 `N/A`，绝不回退假值。需管理员权限。
 - **GPU 温度**：NVIDIA 走 `nvidia-smi`；其他显卡由 LHM 的 `GPU Core` 补充。
 - **CPU 利用率**：直接调 `GetSystemTimes` 取系统内核/用户/空闲时间，两次采样做差得到利用率（`忙碌 = (kernel + user) - idle`）。**不用性能计数器 `Processor\% Processor Time`**——本机实测该计数器会偶发返回精确的 `0`（真实占用 5%~8% 时也报 0），同时会虚高到 30% 以上；换成内核时间戳差分后，500ms 采样稳定、几乎零开销，也免掉了 PDH 冷启动那 300ms~4.5 秒。采样还没拿到有效间隔时显示 `…` 而不是 `0%`。
@@ -119,7 +128,7 @@ Stop-Process -Name SysInfoDash -Force
 - **把手实时条**：CPU / 内存 / GPU / 显存直接用百分比；网速按**单块物理网卡的链路利用率**（`字节/秒 × 8 ÷ 网卡速率`，多网卡取最大值，再开方缩放），并排除 Hyper-V / WSL / VPN / 隧道等虚拟网卡——它们的 10Gbps 链路速率与真实流量无关，混入分母会把条压成几个像素、看起来“一直不动”。**每 500ms 采样一次**，UI 发现快照引用变了才重绘（不再按固定节拍硬刷），因此数字与条都跟得上真实变化；把手上两条指标各有一条独立底轨，数值再低也至少留 2px 可见。
 - **磁盘读写**：`PhysicalDisk` 计数器判定活动灯 + 字节差值算速率。
 - **内存 / 显存怎么区分**：显存按进程取值于 WDDM 计数器 `GPU Process Memory`（实例名形如 `pid_1234_luid_...`，取 `Dedicated Usage + Shared Usage`），内存取 `max(工作集, 提交大小)`；两者都有就标 `显存+内存`，只有显存标 `显存`，否则标 `内存`。注意不能用 `GPU Adapter Memory`——那是按适配器统计的，没有进程实例。
-- **模型占用（ollama）**：进程吃内存 ≠ 进程有病。`llama-server` 常驻 3~4GB 是模型权重，杀进程只会让下次问答重新加载、还可能拖垮 ollama 服务；正确做法是调 `POST /api/generate {"model":...,"keep_alive":0}` 让服务端自己卸载权重（实测本机 `llama3.2:3b` 3682MB → `llama-server` 退出、内存归零、`/api/ps` 为空，ollama 本体存活）。`expires_at` 年份 ≥ 今年+1 说明 `keep_alive` 被设成了极大值（永不释放），模型页会直接标出来。
+- **模型占用（ollama）**：进程吃内存 ≠ 进程有病。`llama-server` 常驻 3~4GB 是模型权重，杀进程只会让下次问答重新加载、还可能拖垮 ollama 服务；正确做法是调 `POST /api/generate {"model":...,"keep_alive":0}` 让服务端自己卸载权重（实测本机 `qwen3.8:27b` ctx=4096 时 `size = size_vram = 17460237433`，卸载后显存 31459MiB → 689MiB、`llama-server` 退出、`/api/ps` 为空，ollama 本体存活）。`size` 是权重 + KV cache 总量，`size_vram` 是其中落在显存的部分，**两者之差就是仍压在内存里的量**，所以清理窗口按「显存 MB / 内存 MB」分列并分别汇总个数。`expires_at` 年份 ≥ 今年+1 说明 `keep_alive` 被设成了极大值（永不释放），模型页会直接标成「常驻不释放」。
 - **鼠标穿透**：`user32.dll` 的 `SetWindowLong` 设置 `WS_EX_TRANSPARENT` 扩展样式。
 - **单实例**：命名互斥体 `SysInfoDash_SingleInstance`；再次启动时不弹「已经在运行」，而是向已有窗口发送注册窗口消息（兜底再按进程名找主窗口）把它唤到前台。
 
@@ -135,6 +144,15 @@ Stop-Process -Name SysInfoDash -Force
 | 后台采集器就绪（CPU 基线 / 网卡 / 磁盘计数器） | +370~400ms（不挡窗口；其中 CPU 基线已降到 0ms） |
 | 显存容量（命中缓存） | +3ms（原来每次启动都跑 dxdiag，最长可等 30 秒） |
 
+另一台机器（i7-13790F / 96G / RTX 4080 SUPER / 100% 单屏）v1.1.0 实测：
+
+| 阶段 | 耗时 |
+|---|---|
+| 单实例检查（提权重启路径） | **0ms**（v1.0.0 固定 `Thread.Sleep(700)`，占满整段启动时间） |
+| 构造窗口 | 32~41ms |
+| **进程启动 → 窗口出现** | **43ms**（同机 v1.0.0 为 747ms） |
+| 显存容量（缓存失效那一次跑 dxdiag） | +4.6s，后台线程，不挡窗口；命中缓存后 +2ms |
+
 关键改动（这一轮为“启动更快”所做的）：
 1. 性能计数器全部挪到窗口显示**之后**的后台线程（`InitCounters`），窗口不再等 PDH 初始化；
 2. CPU 利用率不再依赖 `Processor` 计数器，改为 `GetSystemTimes` 差分，采集器初始化里的 `cpuBase` 从 340~4600ms 降到 **0ms**；
@@ -142,7 +160,8 @@ Stop-Process -Name SysInfoDash -Force
 4. 配置 / 缓存读写换成自带的 `JsonMini`，不再加载 `System.Web.Extensions`（配置加载 42ms → 5ms）；
 5. 显存容量按显卡指纹缓存，dxdiag 只在「换卡 / 缓存失效且容量不全」时跑；
 6. 单实例冲突改为唤醒已有窗口，不再弹框阻塞；
-7. 采集器延迟到 `OnShown` 创建（首帧不等采集）。
+7. 采集器延迟到 `OnShown` 创建（首帧不等采集）；
+8. 提权重启路径不再固定 `Thread.Sleep(700)`，改成每 25ms 轮询抢单实例互斥体（通常 25~50ms 成功，最长等 1.5s 才认定“已有实例在跑”并转为唤醒）。
 
 ## 温度传感器后端（内置 LibreHardwareMonitor 库）
 
@@ -165,6 +184,22 @@ Windows 自带 API 拿不到可信的 CPU 核心温度：ACPI 热区（`Win32_Pe
 
 - `tools\preview\Preview.exe <exe路径> <输出目录>`：反射加载 `SysInfoDash.exe` → 构造 `MainForm` → 离屏 `DrawToBitmap` 出 `panel.png` / `handle.png` / `docked.png`，并打印快照实时数值、菜单项数量、把手「非背景色像素数」。用于验证绘制与实时数据（不依赖截屏，绕开“窗口被别的置顶窗口挡住”的问题）。
 - `tools\cfgtest\CfgTest.exe <exe路径>`：验证 `AppConfig.Load / Save` 读写往返。
+
+## 版本变更
+
+### v1.1.0（2026-12-27）
+
+- 大模型占用清理页改为**窗口第一页**，列拆成「显存 MB / 内存 MB / 合计 MB / 位置」，底部汇总 `显存中 N 个 X MB · 内存中 M 个 Y MB · 共 K 个模型 Z MB`；新增「全部卸载」与「全部模型 / 只看占显存的 / 只看占内存的」筛选（切换筛选不重扫服务）。
+- 右键菜单拆成两项：「大模型占用清理（显存 / 内存）」直接开模型页，「清理僵尸进程」直接开进程页。
+- 修复 `OLLAMA_HOST=0.0.0.0`（本机就是这个值）导致清理窗口只显示“连不上”的问题：解析并规范化 host/端口，连不上再回退 `127.0.0.1:11434` 重试一次；`expires_at` 解析改为不变文化解析并支持 `Z` 结尾。
+- 修复显存总量被 dxdiag 覆盖成偏小值并被缓存的问题（32760MB 被写成 32367MB）：改为只在 dxdiag 的值更大时采用。
+- 修复提权重启路径固定 `Thread.Sleep(700)` 造成的启动等待：改为 25ms 轮询抢互斥体，本机启动从 747ms 降到 43ms。
+- 修复模型页空态可能残留“正在查询…”文案的顺序问题；进程页改为切到该页才扫描，不再拖慢窗口首帧。
+- 新增 `src\Version.cs`（`1.1.0`，写入 exe 文件属性）、`tools\modeltest\`（模型页回归工具）。
+
+### v1.0.0
+
+- 首个公开版本：CPU / 内存 / GPU / 显存 / 网络 / 磁盘监控、贴边把手、托盘、主题、开机自启、僵尸进程清理、ollama 模型卸载。
 
 ## 已知限制
 

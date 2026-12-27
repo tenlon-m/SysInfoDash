@@ -834,7 +834,10 @@ namespace SysInfoDash
                     ulong ded = 0, shd = 0;
                     if (TryDxdiag(out ded, out shd))
                     {
-                        if (ded > 0) _gpuDedTotalMB = ded;
+                        // dxdiag 报的“专用显存”往往比注册表 qwMemorySize 小一点（不含驱动保留段），
+                        // 直接覆盖会把 32760 MB 的卡显示成 32367 MB，而且这个偏小值会被写进缓存长期生效。
+                        // 因此只在 dxdiag 的值更大时才采用。
+                        if (ded > _gpuDedTotalMB) _gpuDedTotalMB = ded;
                         if (shd > 0) _gpuSharedTotalMB = shd;
                     }
                 }

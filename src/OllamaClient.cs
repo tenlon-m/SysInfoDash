@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -14,16 +15,87 @@ namespace SysInfoDash
     /// </summary>
     internal static class OllamaClient
     {
-        internal const string BaseUrl = "http://127.0.0.1:11434";
+        private const string FallbackUrl = "http://127.0.0.1:11434";
+
+        // 实际使用的基础地址：优先按 OLLAMA_HOST 解析出来的地址，连不上再退回 127.0.0.1:11434。
+        private static string _baseUrl = ResolveBaseUrl();
+
+        internal static string BaseUrl
+        {
+            get { return _baseUrl; }
+        }
+
+        /// <summary>
+        /// 解析 OLLAMA_HOST。这个变量在真实机器上什么样都有：
+        ///   0.0.0.0:11434（监听全部网卡）、"[::]:11434"、":11434"、"http://127.0.0.1:8080"、"localhost"、空。
+        /// 直接拼接会得到 http://0.0.0.0:11434 这种连不上的地址（本机就是这么配的），
+        /// 所以统一把 0.0.0.0 / * / :: / 空 / localhost 规范成 127.0.0.1，缺端口补 11434。
+        /// </summary>
+        private static string ResolveBaseUrl()
+        {
+            string raw = "";
+            try { raw = Environment.GetEnvironmentVariable("OLLAMA_HOST"); }
+            catch { raw = ""; }
+            if (raw == null) raw = "";
+            raw = raw.Trim();
+            if (raw.Length == 0) return FallbackUrl;
+            if (raw.IndexOf("://", StringComparison.Ordinal) < 0) raw = "http://" + raw;
+
+            string scheme = "http";
+            string rest = raw;
+            int sp = rest.IndexOf("://", StringComparison.Ordinal);
+            if (sp > 0)
+            {
+                scheme = rest.Substring(0, sp).ToLowerInvariant();
+                rest = rest.Substring(sp + 3);
+            }
+
+            // 去掉路径 / 结尾斜杠
+            int slash = rest.IndexOf('/');
+            if (slash >= 0) rest = rest.Substring(0, slash);
+
+            string host = rest;
+            string port = "";
+            int lb = rest.LastIndexOf(']');           // IPv6 形式 [::1]:11434
+            if (lb >= 0)
+            {
+                host = rest.Substring(0, lb + 1);
+                int colon = rest.IndexOf(':', lb);
+                if (colon > 0) port = rest.Substring(colon + 1);
+            }
+            else
+            {
+                int colon = rest.LastIndexOf(':');
+                if (colon >= 0)
+                {
+                    host = rest.Substring(0, colon);
+                    port = rest.Substring(colon + 1);
+                }
+            }
+
+            host = host.Trim();
+            string bare = host.Trim('[', ']').ToLowerInvariant();
+            if (bare.Length == 0 || bare == "0.0.0.0" || bare == "*" || bare == "::"
+                || bare == "::0" || bare == "localhost")
+                host = "127.0.0.1";
+
+            int portNum;
+            if (!int.TryParse(port, out portNum) || portNum <= 0 || portNum > 65535) portNum = 11434;
+
+            if (scheme != "http") scheme = "http";
+            return scheme + "://" + host + ":" + portNum;
+        }
 
         internal sealed class LoadedModel
         {
             public string Name = "";
             public double SizeMB;
             public double VramMB;
+            public double MemMB;          // 非显存部分（内存里驻留的权重 + KV cache）
             public string Param = "";
             public string Quant = "";
             public string ExpiresRaw = "";
+            public string ExpiresText = "";
             public DateTime Expires = DateTime.MinValue;
         }
 
@@ -34,9 +106,9 @@ namespace SysInfoDash
             List<LoadedModel> list = new List<LoadedModel>();
             int status;
             string body;
-            if (!TryRequest("GET", BaseUrl + "/api/ps", null, timeoutMs, out status, out body))
+            if (!Request("GET", "/api/ps", null, timeoutMs, out status, out body))
             {
-                error = "连不上 " + BaseUrl + "（ollama 好像没在运行）";
+                error = "连不上 " + _baseUrl + "（ollama 没在运行）";
                 return list;
             }
             if (status < 200 || status >= 300)
@@ -55,8 +127,11 @@ namespace SysInfoDash
                     if (d == null) continue;
                     LoadedModel m = new LoadedModel();
                     m.Name = JsonMini.GetString(d, "name", "?");
+                    if (m.Name == "?") m.Name = JsonMini.GetString(d, "model", "?");
                     m.SizeMB = JsonMini.GetNumber(d, "size", 0) / (1024.0 * 1024.0);
                     m.VramMB = JsonMini.GetNumber(d, "size_vram", 0) / (1024.0 * 1024.0);
+                    if (m.VramMB > m.SizeMB) m.VramMB = m.SizeMB;
+                    m.MemMB = m.SizeMB - m.VramMB;
                     m.ExpiresRaw = JsonMini.GetString(d, "expires_at", "");
                     m.Expires = ParseDate(m.ExpiresRaw);
                     Dictionary<string, object> det = JsonMini.GetObject(d, "details");
@@ -79,9 +154,9 @@ namespace SysInfoDash
             string payload = "{\"model\":" + JsonMini.Quote(model) + ",\"keep_alive\":0,\"stream\":false}";
             int status;
             string body;
-            if (!TryRequest("POST", BaseUrl + "/api/generate", payload, timeoutMs, out status, out body))
+            if (!Request("POST", "/api/generate", payload, timeoutMs, out status, out body))
             {
-                error = "连不上 " + BaseUrl;
+                error = "连不上 " + _baseUrl;
                 return false;
             }
             if (status < 200 || status >= 300)
@@ -97,10 +172,28 @@ namespace SysInfoDash
         {
             int status;
             string body;
-            return TryRequest("GET", BaseUrl + "/api/ps", null, timeoutMs, out status, out body);
+            return Request("GET", "/api/ps", null, timeoutMs, out status, out body);
         }
 
         // ---------------- HTTP ----------------
+
+        // 先试解析出来的地址；连不上（不是 HTTP 报错，而是根本没连上）再退回 127.0.0.1:11434 试一次，
+        // 成功就把 _baseUrl 记住，后续都用能连通的地址。
+        private static bool Request(string method, string path, string json, int timeoutMs,
+            out int status, out string body)
+        {
+            if (TryRequest(method, _baseUrl + path, json, timeoutMs, out status, out body)) return true;
+            if (!String.Equals(_baseUrl, FallbackUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                if (TryRequest(method, FallbackUrl + path, json, timeoutMs, out status, out body))
+                {
+                    _baseUrl = FallbackUrl;
+                    AppLog.Info("ollama: 改用回退地址 " + FallbackUrl);
+                    return true;
+                }
+            }
+            return false;
+        }
 
         private static bool TryRequest(string method, string url, string json, int timeoutMs,
             out int status, out string body)
@@ -163,12 +256,22 @@ namespace SysInfoDash
             if (String.IsNullOrEmpty(s)) return DateTime.MinValue;
             try
             {
-                string t = s;
+                string t = s.Trim();
                 int dot = t.IndexOf('.');
-                if (dot > 0) t = t.Substring(0, dot);
-                int plus = t.IndexOf('+');
-                if (plus > 0) t = t.Substring(0, plus);
+                if (dot > 0)
+                {
+                    // 纳秒位数不定，DateTime 只认 7 位，直接砍到秒最省事
+                    int end = t.Length;
+                    int plus = t.IndexOf('+');
+                    int minus = t.IndexOf('-', 10);
+                    int z = t.IndexOf('Z');
+                    if (plus > 0 && plus < end) end = plus;
+                    if (minus > 0 && minus < end) end = minus;
+                    if (z > 0 && z < end) end = z;
+                    t = t.Substring(0, dot) + (end > dot ? t.Substring(end) : "");
+                }
                 DateTime dt;
+                if (DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt)) return dt;
                 if (DateTime.TryParse(t, out dt)) return dt;
             }
             catch { }
