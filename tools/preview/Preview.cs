@@ -16,6 +16,7 @@ internal static class Preview
     {
         string exe = args[0];
         string outDir = args[1];
+        if (!System.IO.Directory.Exists(outDir)) System.IO.Directory.CreateDirectory(outDir);
 
         Assembly asm = Assembly.LoadFrom(exe);
         Type formType = asm.GetType("SysInfoDash.MainForm", true);
@@ -117,6 +118,8 @@ internal static class Preview
 
     private static void Save(Form form, string path)
     {
+        // 分层窗口（Opacity < 100%）上 DrawToBitmap 会直接抛异常，截图前先恢复为不透明
+        if (form.Opacity < 1.0) form.Opacity = 1.0;
         Bitmap bmp = new Bitmap(Math.Max(1, form.Width), Math.Max(1, form.Height));
         try
         {

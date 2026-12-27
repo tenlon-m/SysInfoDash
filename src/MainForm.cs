@@ -729,17 +729,28 @@ namespace SysInfoDash
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
+            // 最小化 / 被系统以 0 尺寸 DC 绘制 / 离屏 DrawToBitmap 时会画出无效矩形，
+            // DrawString 会抛“参数无效”（历史 error.log 里 2026-12-02 那条就是这么来的）。
+            // 这种帧直接跳过，其余异常也只记日志，绝不因为画坏一帧就弹框或崩掉。
+            if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+            try { PaintCore(e.Graphics); }
+            catch (Exception ex) { AppLog.Warn("paint", ex); }
+        }
+
+        private void PaintCore(Graphics g)
+        {
+            // DPI 系数兜底：极小/极大值会让 ScaleTransform 与尺寸换算崩
+            float dpi = (_dpi > 0.1f && _dpi < 8f) ? _dpi : 1f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             // 把 96 基准逻辑坐标映射到物理像素（高DPI时放大，100%时不变）
-            g.ScaleTransform(_dpi, _dpi);
+            g.ScaleTransform(dpi, dpi);
             Palette p = _p;
 
             if (_dockCtl.IsHandle)
             {
-                int hw = Math.Max(1, (int)Math.Round(ClientSize.Width / _dpi));
-                int hh = Math.Max(1, (int)Math.Round(ClientSize.Height / _dpi));
+                int hw = Math.Max(1, (int)Math.Round(ClientSize.Width / dpi));
+                int hh = Math.Max(1, (int)Math.Round(ClientSize.Height / dpi));
                 bool vertical = (_dockCtl.Edge == DockEdge.Left || _dockCtl.Edge == DockEdge.Right);
                 HandleRenderer.Draw(g, hw, hh, vertical, p, HandleLen,
                     DockMetrics.Valid(_config), (_collector != null) ? _collector.Current : null);
@@ -747,8 +758,8 @@ namespace SysInfoDash
             }
 
             // 客户区物理像素 → 逻辑像素
-            int w = Math.Max(1, (int)Math.Round(ClientSize.Width / _dpi));
-            int h = Math.Max(1, (int)Math.Round(ClientSize.Height / _dpi));
+            int w = Math.Max(1, (int)Math.Round(ClientSize.Width / dpi));
+            int h = Math.Max(1, (int)Math.Round(ClientSize.Height / dpi));
             using (GraphicsPath path = GraphicsUtil.RoundedPath(1, 1, w - 2, h - 2, 8))
             using (Brush bg = new SolidBrush(p.Bg))
             using (Pen border = new Pen(p.Border))
