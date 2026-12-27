@@ -398,16 +398,24 @@ namespace SysInfoDash
             if (Show(AppConfig.ItemCpuSpeed)) n++;
             if (Show(AppConfig.ItemCpuTemp)) n++;
             if (Show(AppConfig.ItemMem)) n++;
+            if (Show(AppConfig.ItemCommit)) n++;
             if (Show(AppConfig.ItemGpu)) n++;
             if (Show(AppConfig.ItemGpuMem))
             {
                 n++;
                 if (snap != null && snap.GpuSharedTotalMB > 0) n++;
             }
+            if (Show(AppConfig.ItemGpuPower)) n++;
+            if (Show(AppConfig.ItemFan)) n++;
             if (Show(AppConfig.ItemNet)) n++;
+            if (Show(AppConfig.ItemNetTotal)) n++;
             if (Show(AppConfig.ItemDisk))
                 n += (snap != null && snap.Disks.Count > 0) ? snap.Disks.Count : 1;
+            if (Show(AppConfig.ItemDiskAct)) n++;
             if (Show(AppConfig.ItemDiskIo)) n++;
+            if (Show(AppConfig.ItemUptime)) n++;
+            // 没有电池的机器（台式机）不占这一行
+            if (Show(AppConfig.ItemBattery) && snap != null && snap.HasBattery) n++;
             return n;
         }
 
@@ -776,6 +784,7 @@ namespace SysInfoDash
                 if (Show(AppConfig.ItemCpuSpeed)) y = DrawFreqRow(g, s, y, text);
                 if (Show(AppConfig.ItemCpuTemp)) y = DrawTempRow(g, s, y, text);
                 if (Show(AppConfig.ItemMem)) y = DrawMemRow(g, s, y, text);
+                if (Show(AppConfig.ItemCommit)) y = DrawCommitRow(g, s, y, text);
                 if (Show(AppConfig.ItemGpu)) y = DrawGpuRow(g, s, y, text);
                 if (Show(AppConfig.ItemGpuMem))
                 {
@@ -783,7 +792,10 @@ namespace SysInfoDash
                     if (s != null && s.GpuSharedTotalMB > 0)
                         y = DrawGpuSharedRow(g, s, y, text);
                 }
+                if (Show(AppConfig.ItemGpuPower)) y = DrawGpuPowerRow(g, s, y, text);
+                if (Show(AppConfig.ItemFan)) y = DrawFanRow(g, s, y, text);
                 if (Show(AppConfig.ItemNet)) y = DrawNetRow(g, s, y, text);
+                if (Show(AppConfig.ItemNetTotal)) y = DrawNetTotalRow(g, s, y, text);
                 if (Show(AppConfig.ItemDisk))
                 {
                     if (s != null && s.Disks.Count > 0)
@@ -792,7 +804,11 @@ namespace SysInfoDash
                     else
                         y = DrawDiskRow(g, null, y, text);
                 }
+                if (Show(AppConfig.ItemDiskAct)) y = DrawDiskActRow(g, s, y, text);
                 if (Show(AppConfig.ItemDiskIo)) y = DrawIoRow(g, s, y, text);
+                if (Show(AppConfig.ItemUptime)) y = DrawUptimeRow(g, s, y, text);
+                if (Show(AppConfig.ItemBattery) && s != null && s.HasBattery)
+                    y = DrawBatteryRow(g, s, y, text);
             }
         }
 
@@ -914,6 +930,20 @@ namespace SysInfoDash
             return y + RowH + RowGap;
         }
 
+        private int DrawCommitRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string mode = Mode(AppConfig.ItemCommit);
+            string val = "…";
+            double ratio = 0;
+            if (s != null && s.CommitTotalMB > 0)
+            {
+                val = SysFormat.MemPair(s.CommitUsedMB, s.CommitTotalMB);
+                ratio = s.CommitUsedMB / (double)s.CommitTotalMB;
+            }
+            DrawRowCore(g, y, "提交", _p.Mem, ratio, val, mode, text);
+            return y + RowH + RowGap;
+        }
+
         private int DrawGpuRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
         {
             string mode = Mode(AppConfig.ItemGpu);
@@ -955,6 +985,97 @@ namespace SysInfoDash
                 ratio = s.GpuSharedUsedMB / (double)s.GpuSharedTotalMB;
             }
             DrawRowCore(g, y, "共享", _p.GpuMem, ratio, val, mode, text);
+            return y + RowH + RowGap;
+        }
+
+        private int DrawGpuPowerRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string mode = Mode(AppConfig.ItemGpuPower);
+            string val = "N/A";
+            double ratio = 0;
+            if (s != null && s.GpuPowerW.HasValue)
+            {
+                val = s.GpuPowerW.Value.ToString("0") + "W";
+                if (s.GpuPowerLimitW > 1f)
+                {
+                    val += "/" + s.GpuPowerLimitW.ToString("0") + "W";
+                    ratio = s.GpuPowerW.Value / s.GpuPowerLimitW;
+                }
+                if (s.GpuClockMhz.HasValue)
+                    val += " " + (s.GpuClockMhz.Value / 1000f).ToString("0.0") + "G";
+            }
+            DrawRowCore(g, y, "功耗", _p.Temp, ratio, val, mode, text);
+            return y + RowH + RowGap;
+        }
+
+        private int DrawFanRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string val = "N/A";
+            if (s != null && (s.CpuFanRpm.HasValue || s.GpuFanPct.HasValue))
+            {
+                // CPU 风扇是主板 Super I/O 报的 RPM，GPU 风扇 nvidia-smi 报的是百分比，单位不同不能混写
+                string cpu = s.CpuFanRpm.HasValue ? s.CpuFanRpm.Value.ToString("0") + "转" : "";
+                string gpu = s.GpuFanPct.HasValue ? s.GpuFanPct.Value.ToString("0") + "%" : "";
+                if (cpu != "" && gpu != "") val = cpu + " " + gpu;
+                else if (cpu != "") val = cpu;
+                else val = "GPU " + gpu;   // 只有显卡风扇时标明是 GPU 的，不然“0%”看不出是谁的
+            }
+            g.DrawString("风扇", _font, text, (float)PadX, (float)(y + _textOffY));
+            DrawValue(g, y, val, text, AppConfig.ModeBoth, _smallFont);
+            return y + RowH + RowGap;
+        }
+
+        private int DrawNetTotalRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string val = "…";
+            if (s != null)
+                val = "↓" + SysFormat.Data(s.NetTotalRxBytes) + " ↑" + SysFormat.Data(s.NetTotalTxBytes);
+            // 累计流量没有“上限”，所以固定只显示数字（不画条）
+            g.DrawString("累计", _font, text, (float)PadX, (float)(y + _textOffY));
+            DrawValue(g, y, val, text, AppConfig.ModeBoth, _smallFont);
+            return y + RowH + RowGap;
+        }
+
+        private static string UptimeText(double sec)
+        {
+            if (sec <= 0) return "…";
+            long t = (long)sec;
+            long d = t / 86400;
+            long h = (t % 86400) / 3600;
+            long m = (t % 3600) / 60;
+            if (d > 0) return d + "天" + h + "时";
+            if (h > 0) return h + "时" + (m < 10 ? "0" + m : m.ToString()) + "分";
+            return m + "分";
+        }
+
+        private int DrawUptimeRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string val = (s != null) ? UptimeText(s.UptimeSec) : "…";
+            g.DrawString("运行", _font, text, (float)PadX, (float)(y + _textOffY));
+            DrawValue(g, y, val, text, AppConfig.ModeBoth, _font);
+            return y + RowH + RowGap;
+        }
+
+        private int DrawDiskActRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string mode = Mode(AppConfig.ItemDiskAct);
+            string val = "N/A";
+            double ratio = 0;
+            if (s != null && s.DiskActiveValid)
+            {
+                val = s.DiskActivePct.ToString("0") + "%";
+                ratio = s.DiskActivePct / 100.0;
+            }
+            DrawRowCore(g, y, "活动", _p.Disk, ratio, val, mode, text);
+            return y + RowH + RowGap;
+        }
+
+        private int DrawBatteryRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string mode = Mode(AppConfig.ItemBattery);
+            string val = (s != null && s.BatteryText != "") ? s.BatteryText : "N/A";
+            double ratio = (s != null && s.BatteryPercent >= 0) ? s.BatteryPercent / 100.0 : 0;
+            DrawRowCore(g, y, "电池", _p.Net, ratio, val, mode, text);
             return y + RowH + RowGap;
         }
 
@@ -1221,11 +1342,18 @@ namespace SysInfoDash
             AddShowItem(miItems, AppConfig.ItemCpuSpeed, "CPU频率");
             AddShowItem(miItems, AppConfig.ItemCpuTemp, "CPU温度");
             AddShowItem(miItems, AppConfig.ItemMem, "内存");
+            AddShowItem(miItems, AppConfig.ItemCommit, "提交内存(含页面文件)");
             AddShowItem(miItems, AppConfig.ItemGpu, "GPU利用率");
             AddShowItem(miItems, AppConfig.ItemGpuMem, "显存(含共享)");
+            AddShowItem(miItems, AppConfig.ItemGpuPower, "GPU功耗/频率");
+            AddShowItem(miItems, AppConfig.ItemFan, "风扇转速");
             AddShowItem(miItems, AppConfig.ItemNet, "网络速度");
+            AddShowItem(miItems, AppConfig.ItemNetTotal, "累计流量");
             AddShowItem(miItems, AppConfig.ItemDisk, "磁盘容量");
+            AddShowItem(miItems, AppConfig.ItemDiskAct, "磁盘活动时间");
             AddShowItem(miItems, AppConfig.ItemDiskIo, "磁盘读写灯");
+            AddShowItem(miItems, AppConfig.ItemUptime, "系统运行时长");
+            AddShowItem(miItems, AppConfig.ItemBattery, "电池(笔记本)");
             _menu.Items.Add(miItems);
 
             // ---- 显示方式 ----
@@ -1234,10 +1362,14 @@ namespace SysInfoDash
             AddModeItem(miModes, AppConfig.ItemCpuSpeed, "CPU频率");
             AddModeItem(miModes, AppConfig.ItemCpuTemp, "CPU温度");
             AddModeItem(miModes, AppConfig.ItemMem, "内存");
+            AddModeItem(miModes, AppConfig.ItemCommit, "提交内存");
             AddModeItem(miModes, AppConfig.ItemGpu, "GPU利用率");
             AddModeItem(miModes, AppConfig.ItemGpuMem, "显存(含共享)");
+            AddModeItem(miModes, AppConfig.ItemGpuPower, "GPU功耗/频率");
             AddModeItem(miModes, AppConfig.ItemNet, "网络速度");
             AddModeItem(miModes, AppConfig.ItemDisk, "磁盘容量");
+            AddModeItem(miModes, AppConfig.ItemDiskAct, "磁盘活动时间");
+            AddModeItem(miModes, AppConfig.ItemBattery, "电池");
             miModes.DropDownItems.Add(new ToolStripSeparator());
             AddModeAll(miModes, "全部：数字", AppConfig.ModeNumber);
             AddModeAll(miModes, "全部：条形", AppConfig.ModeBar);

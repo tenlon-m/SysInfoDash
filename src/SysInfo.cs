@@ -39,6 +39,12 @@ namespace SysInfoDash
         public float? CpuTemp = null;        // °C
         public ulong MemTotalMB = 0;
         public ulong MemUsedMB = 0;
+        // 提交内存（= 物理内存 + 页面文件）：任务管理器里的“已提交 x/y”。
+        // 物理内存看着还有空余、提交已接近上限时，程序会开始失败，这一行能提前看出来。
+        public ulong CommitTotalMB = 0;
+        public ulong CommitUsedMB = 0;
+        // 系统已运行秒数（GetTickCount64，不含休眠/待机时长）
+        public double UptimeSec = 0;
         public float? GpuUsage = null;       // %
         public float? GpuTemp = null;        // °C
         public ulong GpuDedTotalMB = 0;      // 专用显存
@@ -52,11 +58,27 @@ namespace SysInfoDash
         public long NetLinkBits = 0;         // 参与统计的物理网卡中最高链路速率（bit/s），仅供兼容/兜底
         public double NetDownRatio = 0;      // 0~1：各物理网卡“接收链路利用率”的最大值
         public double NetUpRatio = 0;        // 0~1：各物理网卡“发送链路利用率”的最大值
+        public ulong NetTotalRxBytes = 0;    // 本次开机以来累计接收字节（物理网卡合计）
+        public ulong NetTotalTxBytes = 0;    // 本次开机以来累计发送字节
+        // GPU 功耗 / 频率 / 风扇：nvidia-smi 顺手就能查到，不必额外装东西
+        public float? GpuPowerW = null;
+        public float GpuPowerLimitW = 0f;
+        public float? GpuClockMhz = null;
+        public float? GpuFanPct = null;      // GPU 风扇转速百分比（nvidia-smi 报的是 %，不是 RPM）
+        // CPU 风扇转速（主板 Super I/O，需管理员 + 传感器库）
+        public float? CpuFanRpm = null;
+        // 电池（只有笔记本等带电池的机器才有值）
+        public bool HasBattery = false;
+        public int BatteryPercent = -1;
+        public string BatteryText = "";
         public List<DiskInfo> Disks = new List<DiskInfo>();
         public double DiskReadBps = 0;
         public double DiskWriteBps = 0;
         public bool DiskReadActive = false;
         public bool DiskWriteActive = false;
+        // 最忙那块盘的“活动时间百分比”（PhysicalDisk\% Disk Time 的实例最大值）
+        public float DiskActivePct = 0f;
+        public bool DiskActiveValid = false;
     }
 
     /// <summary>
@@ -80,6 +102,7 @@ namespace SysInfoDash
         private ulong _netPrevUp = 0;
         private Dictionary<string, PerformanceCounter> _diskRead = new Dictionary<string, PerformanceCounter>();
         private Dictionary<string, PerformanceCounter> _diskWrite = new Dictionary<string, PerformanceCounter>();
+        private Dictionary<string, PerformanceCounter> _diskBusy = new Dictionary<string, PerformanceCounter>();
         private Dictionary<string, PerformanceCounter> _gpuEng = new Dictionary<string, PerformanceCounter>();
         private Dictionary<string, PerformanceCounter> _gpuDedUsed = new Dictionary<string, PerformanceCounter>();
         private Dictionary<string, PerformanceCounter> _gpuShUsed = new Dictionary<string, PerformanceCounter>();
@@ -100,6 +123,13 @@ namespace SysInfoDash
         private float? _lastGpuUsage;           // 最近有效 GPU 利用率
         private float? _lastGpuTemp;            // 最近有效 GPU 温度
         private int _lastGpuOkMs = -100000;     // GPU 利用率获取时刻
+        private float? _lastCpuFan;             // 最近有效 CPU 风扇转速
+        private int _lastFanOkMs = -100000;
+        private float? _lastGpuPower;           // 最近有效 GPU 功耗
+        private float _lastGpuPowerLimit;       // 功耗上限（W）
+        private float? _lastGpuClock;           // 显卡当前频率（MHz）
+        private float? _lastGpuFan;             // 显卡风扇百分比
+        private int _lastGpuPowerOkMs = -100000;
 
         // 显存容量（专用/共享总量），由后台线程一次性获取
         private ulong _gpuDedTotalMB;
@@ -215,6 +245,14 @@ namespace SysInfoDash
                     UpdateNet(s);
                     UpdateDisk(s);
 
+                    // 系统运行时长：GetTickCount64 是毫秒计数，零开销
+                    s.UptimeSec = NativeMethods.UptimeSeconds();
+
+                    // 电池：只有带电池的机器才有意义（台式机直接不显示这一行）
+                    s.HasBattery = _batHas;
+                    s.BatteryPercent = _batPct;
+                    s.BatteryText = _batText;
+
                     // 显存用量每轮都填充（容量由后台一次性获取），避免共享/专用显存数值随 GPU 采集周期抖动
                     s.GpuDedTotalMB = _gpuDedTotalMB;
                     s.GpuSharedTotalMB = _gpuSharedTotalMB;
@@ -222,7 +260,28 @@ namespace SysInfoDash
                     s.GpuSharedUsedMB = _gpuSharedUsedMB;
 
                     if (now - _lastGpuMs >= 2000) { UpdateGpu(s); _lastGpuMs = now; }
-                    if (now - _lastTempMs >= 5000) { UpdateTemp(s); _lastTempMs = now; }
+                    if (now - _lastTempMs >= 5000) { UpdateTemp(s); UpdateBattery(); _lastTempMs = now; }
+
+                    // 风扇 / GPU 功耗：必须放在上面两个“按周期采集”之后——
+                    // 否则这一轮刚采到的值不会被写进缓存，缓存永远是空的（会一直显示 N/A）
+                    if (s.CpuFanRpm.HasValue) { _lastCpuFan = s.CpuFanRpm; _lastFanOkMs = now; }
+                    else if (_lastCpuFan.HasValue && now - _lastFanOkMs < 30000) s.CpuFanRpm = _lastCpuFan;
+
+                    // GPU 的功耗/限制/频率/风扇是同一批 nvidia-smi 字段，一起缓存、一起补，
+                    // 否则 2 秒采集间隔之间的那些帧会漏掉限制和频率（显示成只有“11W”）
+                    if (s.GpuPowerW.HasValue) _lastGpuPower = s.GpuPowerW;
+                    if (s.GpuPowerLimitW > 0f) _lastGpuPowerLimit = s.GpuPowerLimitW;
+                    if (s.GpuClockMhz.HasValue) _lastGpuClock = s.GpuClockMhz;
+                    if (s.GpuFanPct.HasValue) _lastGpuFan = s.GpuFanPct;
+                    if (s.GpuPowerW.HasValue || s.GpuClockMhz.HasValue || s.GpuFanPct.HasValue)
+                        _lastGpuPowerOkMs = now;
+                    if (now - _lastGpuPowerOkMs < 10000)
+                    {
+                        if (!s.GpuPowerW.HasValue) s.GpuPowerW = _lastGpuPower;
+                        if (s.GpuPowerLimitW <= 0f) s.GpuPowerLimitW = _lastGpuPowerLimit;
+                        if (!s.GpuClockMhz.HasValue) s.GpuClockMhz = _lastGpuClock;
+                        if (!s.GpuFanPct.HasValue) s.GpuFanPct = _lastGpuFan;
+                    }
 
                     // 用最近一次有效值填充快照：采集失败或未到采集周期时保持稳定显示，
                     // 超过有效期（源持续不可用）才回到 N/A
@@ -252,6 +311,54 @@ namespace SysInfoDash
                     AppLog.Warn("collect-loop", ex);
                 }
                 Thread.Sleep(SampleIntervalMs);
+            }
+        }
+
+        // ---------------- 电池 ----------------
+
+        private bool _batHas = false;
+        private int _batPct = -1;
+        private string _batText = "";
+
+        /// <summary>
+        /// 电池状态（笔记本才有）。用 SystemInformation.PowerStatus，不需要 WMI，也不额外加依赖；
+        /// 台式机上 BatteryChargeStatus 为 NoSystemBattery，此时整行不显示。
+        /// </summary>
+        private void UpdateBattery()
+        {
+            try
+            {
+                System.Windows.Forms.PowerStatus ps = System.Windows.Forms.SystemInformation.PowerStatus;
+                if (ps.BatteryChargeStatus == System.Windows.Forms.BatteryChargeStatus.NoSystemBattery)
+                {
+                    _batHas = false;
+                    _batPct = -1;
+                    _batText = "";
+                    return;
+                }
+                _batHas = true;
+                float p = ps.BatteryLifePercent;
+                _batPct = (p >= 0f && p <= 1f) ? (int)Math.Round(p * 100) : -1;
+
+                bool charging = (ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online);
+                string state;
+                if (charging) state = (_batPct >= 100) ? "已充满" : "充电中";
+                else state = "放电中";
+
+                string tail = "";
+                int sec = ps.BatteryLifeRemaining;   // -1 表示系统还没算出预计时间
+                if (!charging && sec > 0)
+                {
+                    int h = sec / 3600;
+                    int m = (sec % 3600) / 60;
+                    tail = " · " + h + "h" + (m < 10 ? "0" + m : m.ToString());
+                }
+                _batText = (_batPct >= 0 ? _batPct + "% " : "") + state + tail;
+            }
+            catch (Exception ex)
+            {
+                _batHas = false;
+                AppLog.Warn("battery", ex);
             }
         }
 
@@ -366,6 +473,11 @@ namespace SysInfoDash
             {
                 s.MemTotalMB = m.ullTotalPhys / (1024UL * 1024UL);
                 s.MemUsedMB = (m.ullTotalPhys - m.ullAvailPhys) / (1024UL * 1024UL);
+                // 提交内存：ullTotalPageFile 是“物理内存 + 页面文件”的提交上限，
+                // 与任务管理器「性能 → 内存 → 已提交」口径一致
+                s.CommitTotalMB = m.ullTotalPageFile / (1024UL * 1024UL);
+                s.CommitUsedMB = (m.ullTotalPageFile > m.ullAvailPageFile)
+                    ? (m.ullTotalPageFile - m.ullAvailPageFile) / (1024UL * 1024UL) : 0UL;
             }
         }
 
@@ -479,6 +591,10 @@ namespace SysInfoDash
                 // 退回“全部网卡合计”，至少还能显示总量，不至于全为 0
                 if (!anyPhysical) { recv = allRecv; sent = allSent; }
 
+                // 累计流量：本次开机以来的网卡字节总数（物理网卡合计），不是速率
+                s.NetTotalRxBytes = recv;
+                s.NetTotalTxBytes = sent;
+
                 s.NetLinkBits = maxLinkBits;
                 s.NetDownRatio = (maxDown > 1) ? 1 : maxDown;
                 s.NetUpRatio = (maxUp > 1) ? 1 : maxUp;
@@ -534,7 +650,17 @@ namespace SysInfoDash
                         stale.Add(k);
                     }
                 }
-                foreach (string k in stale) { _diskRead.Remove(k); _diskWrite.Remove(k); }
+                foreach (string k in stale)
+                {
+                    _diskRead.Remove(k);
+                    _diskWrite.Remove(k);
+                    PerformanceCounter busy;
+                    if (_diskBusy.TryGetValue(k, out busy))
+                    {
+                        try { busy.Dispose(); } catch { }
+                        _diskBusy.Remove(k);
+                    }
+                }
 
                 foreach (string inst in _diskInstances)
                 {
@@ -552,6 +678,14 @@ namespace SysInfoDash
                             PerformanceCounter w = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", inst);
                             w.NextValue();
                             _diskWrite[inst] = w;
+                        }
+                        catch { }
+                        try
+                        {
+                            // % Disk Time：这块盘有多长时间在忙着（比吞吐量更能看出“盘慢”）
+                            PerformanceCounter b = new PerformanceCounter("PhysicalDisk", "% Disk Time", inst);
+                            b.NextValue();
+                            _diskBusy[inst] = b;
                         }
                         catch { }
                     }
@@ -599,6 +733,21 @@ namespace SysInfoDash
             s.DiskWriteBps = wr;
             s.DiskReadActive = rd > 8192.0;
             s.DiskWriteActive = wr > 8192.0;
+
+            // 活动时间：取所有实例里最忙那块（多盘时“有一块在满负荷”比平均值更有意义）。
+            // 该计数器在有队列时可能大于 100，钳到 100；一个实例都建不起来时标记无效，UI 显示 N/A。
+            bool anyBusy = false;
+            float busiest = 0f;
+            foreach (KeyValuePair<string, PerformanceCounter> kv in _diskBusy)
+            {
+                double v = 0;
+                try { v = kv.Value.NextValue(); } catch { }
+                if (v < 0 || v > 100) v = (v > 100) ? 100 : 0;
+                if (!anyBusy || v > busiest) busiest = (float)v;
+                anyBusy = true;
+            }
+            s.DiskActivePct = busiest;
+            s.DiskActiveValid = anyBusy;
 
             // 每块盘自己的灯：阈值低一点（盘多时分到单盘的量本来就小）
             foreach (DiskInfo di in s.Disks)
@@ -971,8 +1120,9 @@ namespace SysInfoDash
             {
                 Process p = new Process();
                 p.StartInfo.FileName = "nvidia-smi.exe";
+                // 一次调用把利用率/显存/温度/功耗/频率/风扇都取回来（多调用一次就多 30~60ms）
                 p.StartInfo.Arguments =
-                    "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits";
+                    "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics,fan.speed --format=csv,noheader,nounits";
                 p.StartInfo.CreateNoWindow = true;
                 p.StartInfo.UseShellExecute = false;
                 p.StartInfo.RedirectStandardOutput = true;
@@ -985,7 +1135,9 @@ namespace SysInfoDash
                 if (lines.Length == 0) return false;
 
                 float usage = 0, memUsed = 0, memTotal = 0, temp = 0;
+                float power = 0, powerLimit = 0, clock = 0, fan = 0;
                 bool ok = false;
+                bool hasFan = false;
                 foreach (string line in lines)
                 {
                     string[] parts = line.Split(',');
@@ -999,6 +1151,15 @@ namespace SysInfoDash
                     if (t > temp) temp = t;
                     memUsed += mu;
                     memTotal += mt;
+
+                    // 后面几列在老驱动上可能是 [N/A]，解析失败就跳过，不影响主数据
+                    float x;
+                    if (parts.Length > 4 && float.TryParse(parts[4].Trim(), out x) && x > 0 && x > power) power = x;
+                    if (parts.Length > 5 && float.TryParse(parts[5].Trim(), out x) && x > 0 && x > powerLimit) powerLimit = x;
+                    if (parts.Length > 6 && float.TryParse(parts[6].Trim(), out x) && x > 0 && x > clock) clock = x;
+                    // 风扇：0 是合法值（待机零转速模式），只有解析失败（[N/A]）才算没有
+                    if (parts.Length > 7 && float.TryParse(parts[7].Trim(), out x) && x >= 0 && x <= 100)
+                    { fan = x; hasFan = true; }
                     ok = true;
                 }
                 if (!ok) return false;
@@ -1008,6 +1169,10 @@ namespace SysInfoDash
                 s.GpuDedTotalMB = (ulong)memTotal;
                 _gpuDedUsedMB = s.GpuDedUsedMB;   // 同步缓存，供每秒快照填充
                 s.GpuTemp = temp;
+                s.GpuPowerW = (power > 0f) ? (float?)power : null;
+                s.GpuPowerLimitW = powerLimit;
+                s.GpuClockMhz = (clock > 0f) ? (float?)clock : null;
+                s.GpuFanPct = hasFan ? (float?)fan : null;
                 return true;
             }
             catch { return false; }
@@ -1100,10 +1265,14 @@ namespace SysInfoDash
             // 拿不到时宁可留空，也不显示 ACPI 热区的固件僵值（多数主板上该值恒定，不随负载变化）。
             float libCpu = 0f;
             float libGpu = 0f;
-            ReadHardwareTemps(out libCpu, out libGpu);
+            float libFan = 0f;
+            ReadHardwareTemps(out libCpu, out libGpu, out libFan);
 
             if (libCpu > 0f) s.CpuTemp = libCpu;
             else s.CpuTemp = null;
+
+            if (libFan > 0f) s.CpuFanRpm = libFan;
+            else s.CpuFanRpm = null;
 
             // 非 NVIDIA 显卡（AMD/Intel）没有 nvidia-smi 数据来源，由传感器库补上
             if (libGpu > 0f && !s.GpuTemp.HasValue) s.GpuTemp = libGpu;
@@ -1242,10 +1411,11 @@ namespace SysInfoDash
         /// 取真实温度：CPU 优先 CPU Package（Intel/AMD 封装温度），其次 Core Max / Core Average，
         /// 最后用主板 Super I/O 报的 CPU Core（插座附近）；GPU 取 GPU Core。
         /// </summary>
-        private static void ReadHardwareTemps(out float cpu, out float gpu)
+        private static void ReadHardwareTemps(out float cpu, out float gpu, out float cpuFan)
         {
             cpu = 0f;
             gpu = 0f;
+            cpuFan = 0f;
             if (!EnsureHardware()) return;
             RefreshHardware();
 
@@ -1255,6 +1425,7 @@ namespace SysInfoDash
             float anyCore = 0f;
             float socket = 0f;
             float gpuCore = 0f;
+            float fanCpu = 0f;    // 名字里带 CPU 的风扇（主板 Super I/O 报的，最准）
 
             IEnumerable hws = GetList(_hardware, "Hardware");
             if (hws == null) return;
@@ -1299,6 +1470,25 @@ namespace SysInfoDash
                     }
                 }
 
+                // 风扇转速：主板 Super I/O（Nuvoton / ITE 等）报的“CPU Fan”最准。
+                // 机箱风扇的名字不带 CPU，不取（避免把机箱风扇当成 CPU 风扇报出去）。
+                if (kind == "Cpu" || kind == "Motherboard")
+                {
+                    IEnumerable fans = GetList(h, "Sensors");
+                    if (fans != null)
+                    {
+                        foreach (object s in fans)
+                        {
+                            if (GetText(s, "SensorType") != "Fan") continue;
+                            float v = GetNumber(s);
+                            if (v <= 0f || v > 12000f) continue;
+                            string n = GetText(s, "Name");
+                            if (n.IndexOf("CPU", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            if (v > fanCpu) fanCpu = v;
+                        }
+                    }
+                }
+
                 // CPU 本体读不到时才用主板 Super I/O（Nuvoton 等）报的 CPU Core
                 if (package <= 0f && coreMax <= 0f && anyCore <= 0f)
                 {
@@ -1326,6 +1516,7 @@ namespace SysInfoDash
             else if (socket > 0f) cpu = socket;
 
             if (gpuCore > 0f) gpu = gpuCore;
+            if (fanCpu > 0f) cpuFan = fanCpu;
         }
 
         // ---------------- 资源释放 ----------------
@@ -1341,6 +1532,7 @@ namespace SysInfoDash
             SafeDispose(_cpuFreqPct);
             foreach (KeyValuePair<string, PerformanceCounter> kv in _diskRead) SafeDispose(kv.Value);
             foreach (KeyValuePair<string, PerformanceCounter> kv in _diskWrite) SafeDispose(kv.Value);
+            foreach (KeyValuePair<string, PerformanceCounter> kv in _diskBusy) SafeDispose(kv.Value);
             foreach (KeyValuePair<string, PerformanceCounter> kv in _gpuEng) SafeDispose(kv.Value);
             foreach (KeyValuePair<string, PerformanceCounter> kv in _gpuDedUsed) SafeDispose(kv.Value);
             foreach (KeyValuePair<string, PerformanceCounter> kv in _gpuShUsed) SafeDispose(kv.Value);

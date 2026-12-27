@@ -33,6 +33,16 @@ namespace SysInfoDash
             return bps.ToString("0") + "B/s";
         }
 
+        /// <summary>字节数（累计流量用）：1.24TB / 88GB / 512MB。</summary>
+        public static string Data(ulong bytes)
+        {
+            double v = bytes;
+            if (v >= 1099511627776.0) return (v / 1099511627776.0).ToString("0.00") + "TB";
+            if (v >= 1073741824.0) return (v / 1073741824.0).ToString(v >= 10737418240.0 ? "0" : "0.0") + "GB";
+            if (v >= 1048576.0) return (v / 1048576.0).ToString("0") + "MB";
+            return bytes.ToString("0") + "B";
+        }
+
         /// <summary>内存/显存“已用/总量”成对显示，小容量用 MB，大容量用 GB。</summary>
         public static string MemPair(ulong used, ulong total)
         {

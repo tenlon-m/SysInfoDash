@@ -68,5 +68,17 @@ namespace SysInfoDash
         {
             return ((ulong)t.HighDateTime << 32) | t.LowDateTime;
         }
+
+        // ---------- 系统运行时长 (GetTickCount64) ----------
+        // 返回开机以来的毫秒数（64 位，不会像 GetTickCount 那样 49.7 天回绕）。
+        // 不含休眠/待机时间，与任务管理器「运行时间」口径略有差异，但足够判断“多久没重启”。
+        [DllImport("kernel32.dll")]
+        internal static extern ulong GetTickCount64();
+
+        internal static double UptimeSeconds()
+        {
+            try { return GetTickCount64() / 1000.0; }
+            catch { return 0; }
+        }
     }
 }

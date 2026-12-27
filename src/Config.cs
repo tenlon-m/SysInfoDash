@@ -18,6 +18,13 @@ namespace SysInfoDash
         public const string ItemNet = "net";
         public const string ItemDisk = "disk";
         public const string ItemDiskIo = "diskio";
+        public const string ItemCommit = "commit";     // 提交内存（物理+页面文件）
+        public const string ItemUptime = "uptime";     // 系统运行时长
+        public const string ItemDiskAct = "diskact";   // 最忙磁盘的活动时间 %
+        public const string ItemGpuPower = "gpupower"; // GPU 功耗 / 频率
+        public const string ItemFan = "fan";           // CPU / GPU 风扇转速
+        public const string ItemNetTotal = "nettotal"; // 开机以来累计流量
+        public const string ItemBattery = "battery";   // 电池（笔记本才有）
 
         // 显示模式
         public const string ModeNumber = "number";
@@ -52,6 +59,13 @@ namespace SysInfoDash
             Show[ItemNet] = true;
             Show[ItemDisk] = true;
             Show[ItemDiskIo] = true;
+            Show[ItemCommit] = true;
+            Show[ItemUptime] = true;
+            Show[ItemDiskAct] = true;
+            Show[ItemGpuPower] = true;
+            Show[ItemFan] = true;
+            Show[ItemNetTotal] = true;
+            Show[ItemBattery] = true;
 
             Mode[ItemCpu] = ModeBoth;
             Mode[ItemCpuSpeed] = ModeBoth;
@@ -62,6 +76,13 @@ namespace SysInfoDash
             Mode[ItemNet] = ModeBoth;
             Mode[ItemDisk] = ModeBar;   // 磁盘按需求默认横向条形图
             Mode[ItemDiskIo] = ModeBoth;
+            Mode[ItemCommit] = ModeBoth;
+            Mode[ItemUptime] = ModeNumber;
+            Mode[ItemDiskAct] = ModeBoth;
+            Mode[ItemGpuPower] = ModeBoth;
+            Mode[ItemFan] = ModeNumber;
+            Mode[ItemNetTotal] = ModeNumber;
+            Mode[ItemBattery] = ModeBoth;
         }
 
         public static string ConfigPath
