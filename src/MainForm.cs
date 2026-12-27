@@ -1023,6 +1023,15 @@ namespace SysInfoDash
                 val = GbTextBytes((ulong)used) + "/" + GbTextBytes(d.TotalBytes) + "GB";
             }
             DrawRowCore(g, y, label, _p.Disk, ratio, val, mode, text);
+
+            // 每块盘自己的读写灯（画在标签区右侧空隙里，不挤条和图）：
+            // 只有这一块盘在读写时才亮，一眼能看出到底是 C: 还是 D: 在动；
+            // 底部「读写」那一行是全部磁盘的合计。
+            if (d != null && (d.ReadActive || d.WriteActive))
+            {
+                int lx = PadX + LabelW - (int)Math.Round(11 * _s);
+                DrawLed(g, lx, y + _ledOffY, true, d.WriteActive ? _p.WriteLed : _p.ReadLed);
+            }
             return y + RowH + RowGap;
         }
 

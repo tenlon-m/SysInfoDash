@@ -17,12 +17,16 @@ using System.Reflection;
 
 namespace SysInfoDash
 {
-    /// <summary>单个磁盘的容量信息。</summary>
+    /// <summary>单个磁盘的容量信息（含该盘自己的读写速率，便于分辨是哪块盘在动）。</summary>
     public class DiskInfo
     {
         public string Name;
         public ulong TotalBytes;
         public ulong FreeBytes;
+        public double ReadBps;          // 本盘读字节/秒
+        public double WriteBps;         // 本盘写字节/秒
+        public bool ReadActive;         // 本盘正在读（灯亮）
+        public bool WriteActive;        // 本盘正在写（灯亮）
     }
 
     /// <summary>一次采集得到的不可变快照。</summary>
@@ -577,16 +581,69 @@ namespace SysInfoDash
             double rd = 0, wr = 0;
             foreach (KeyValuePair<string, PerformanceCounter> kv in _diskRead)
             {
-                try { double v = kv.Value.NextValue(); if (v > 0 && v < 1e12) rd += v; } catch { }
+                double v = 0;
+                try { v = kv.Value.NextValue(); } catch { }
+                if (v < 0 || v >= 1e12) v = 0;
+                rd += v;
+                AssignDiskIo(s, kv.Key, v, true);
             }
             foreach (KeyValuePair<string, PerformanceCounter> kv in _diskWrite)
             {
-                try { double v = kv.Value.NextValue(); if (v > 0 && v < 1e12) wr += v; } catch { }
+                double v = 0;
+                try { v = kv.Value.NextValue(); } catch { }
+                if (v < 0 || v >= 1e12) v = 0;
+                wr += v;
+                AssignDiskIo(s, kv.Key, v, false);
             }
             s.DiskReadBps = rd;
             s.DiskWriteBps = wr;
             s.DiskReadActive = rd > 8192.0;
             s.DiskWriteActive = wr > 8192.0;
+
+            // 每块盘自己的灯：阈值低一点（盘多时分到单盘的量本来就小）
+            foreach (DiskInfo di in s.Disks)
+            {
+                di.ReadActive = di.ReadBps > 2048.0;
+                di.WriteActive = di.WriteBps > 2048.0;
+            }
+        }
+
+        // PhysicalDisk 的实例名可能是 "0 C:"，也可能是 "0 c: d: e:"（一块物理盘切成多个分区 / 盘符）。
+        // 把实例里的盘符全取出来，让同一块物理盘的所有盘符一起亮灯；解析不出盘符的（无盘符虚拟盘）
+        // 只计入全局合计，不影响底部“读写”行。
+        private static void AssignDiskIo(SysInfoSnapshot s, string instance, double bps, bool isRead)
+        {
+            if (s == null || s.Disks == null || bps <= 0) return;
+            List<string> letters = DriveLettersOf(instance);
+            if (letters.Count == 0) return;
+            foreach (DiskInfo di in s.Disks)
+            {
+                if (di.Name == null) continue;
+                string name = di.Name.TrimEnd('\\');
+                bool hit = false;
+                foreach (string L in letters)
+                {
+                    if (string.Equals(name, L, StringComparison.OrdinalIgnoreCase)) { hit = true; break; }
+                }
+                if (!hit) continue;
+                if (isRead) di.ReadBps += bps; else di.WriteBps += bps;
+            }
+        }
+
+        private static List<string> DriveLettersOf(string instance)
+        {
+            List<string> res = new List<string>();
+            if (String.IsNullOrEmpty(instance)) return res;
+            for (int i = 0; i + 1 < instance.Length; i++)
+            {
+                char c = instance[i];
+                if (instance[i + 1] != ':') continue;
+                if (!char.IsLetter(c)) continue;
+                bool leftOk = (i == 0) || (instance[i - 1] == ' ') || (instance[i - 1] == '_');
+                if (!leftOk) continue;
+                res.Add(char.ToUpperInvariant(c) + ":");
+            }
+            return res;
         }
 
         // ---------------- GPU ----------------

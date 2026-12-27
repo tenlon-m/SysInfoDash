@@ -96,7 +96,8 @@ namespace SysInfoDash
             tip.Dock = DockStyle.Top;
             tip.Height = 58;
             tip.Padding = new Padding(12, 8, 12, 4);
-            tip.Text = "「类型」列说明这条进程是吃内存、吃显存还是两者都吃，右侧下拉框可按类型只看一类。" +
+            tip.Text = "「用途」列说明这个程序是干什么的，「能不能清理」列直接给结论：" +
+                       "可以清理 / 可清理，需你确认 / 不用清理 / 不可清理（附原因）。" +
                        "真正无响应的会自动勾选，其余需你自己判断；系统关键进程与常见前台应用不在候选内。" +
                        "内存按“提交大小”统计（工作集被系统回收后仍能看出占用）。";
             tip.ForeColor = Color.FromArgb(80, 80, 80);
@@ -134,14 +135,15 @@ namespace SysInfoDash
             _list.FullRowSelect = true;
             _list.HideSelection = false;
             _list.ShowItemToolTips = true;
-            _list.Columns.Add("进程", 175);
-            _list.Columns.Add("PID", 65, HorizontalAlignment.Right);
-            _list.Columns.Add("类型", 85);
-            _list.Columns.Add("内存 MB", 85, HorizontalAlignment.Right);
-            _list.Columns.Add("显存 MB", 85, HorizontalAlignment.Right);
-            _list.Columns.Add("CPU %", 65, HorizontalAlignment.Right);
-            _list.Columns.Add("运行时长", 90, HorizontalAlignment.Right);
-            _list.Columns.Add("判定", 235);
+            _list.Columns.Add("进程", 140);
+            _list.Columns.Add("PID", 50, HorizontalAlignment.Right);
+            _list.Columns.Add("类型", 70);
+            _list.Columns.Add("内存 MB", 62, HorizontalAlignment.Right);
+            _list.Columns.Add("显存 MB", 62, HorizontalAlignment.Right);
+            _list.Columns.Add("CPU %", 52, HorizontalAlignment.Right);
+            _list.Columns.Add("运行时长", 62, HorizontalAlignment.Right);
+            _list.Columns.Add("用途", 150);
+            _list.Columns.Add("能不能清理", 230);
 
             Panel bottom = new Panel();
             bottom.Dock = DockStyle.Bottom;
@@ -418,58 +420,60 @@ namespace SysInfoDash
 
                     if (IsModelService(name))
                     {
-                        verdict = "本地模型服务（去「模型占用」页卸载，勿结束）";
+                        verdict = "不可清理 · 模型服务（去模型页卸载）";
                         rank = 6;
                         _modelProcCount++;
                     }
                     else if (isProtected)
                     {
-                        verdict = "系统 / 正常应用（已保护）";
+                        verdict = "不可清理 · 系统/正常应用";
                         rank = 8;
                     }
                     else if (hung && wsMB <= 4 && memMB <= 32)
                     {
                         // 工作集被修剪到接近 0 的挂起态（UWP 常见）：系统已在回收，结束没有收益
-                        verdict = "已挂起（系统已回收内存，无需结束）";
+                        verdict = "不用清理 · 已挂起（系统已回收）";
                         rank = 5;
                     }
                     else if (hung)
                     {
-                        verdict = "无响应（挂起）";
+                        verdict = "可清理 · 无响应（已挂起）";
                         autoCheck = true;
                         killable = true;
                         rank = 0;
                     }
                     else if (vramMB >= 512 && idle)
                     {
-                        verdict = "显存占用高且空转（需人工确认）";
+                        verdict = "可清理需确认 · 占显存多但空转";
                         killable = true;
                         rank = 1;
                     }
                     else if (vramMB >= 512)
                     {
-                        verdict = "显存占用高（可能正在使用，勿结束）";
+                        verdict = "暂不清理 · 占显存多，可能正在用";
                         rank = 4;
                     }
                     else if (vramMB >= 128 && !hasWindow && idle)
                     {
-                        verdict = "显存占用较高且无窗口（需人工确认）";
+                        verdict = "可清理需确认 · 占显存、无窗口且空转";
                         killable = true;
                         rank = 2;
                     }
                     else if (!hasWindow && memMB >= 200 && idle)
                     {
-                        verdict = "高内存空转（需人工确认）";
+                        verdict = "可清理需确认 · 占内存多、无窗口且空转";
                         killable = true;
                         rank = 3;
                     }
                     else
                     {
-                        verdict = "无异常";
+                        verdict = "不用清理 · 正常使用中";
                         rank = 7;
                     }
 
                     if (killable) _suspicious++;
+
+                    string purpose = PurposeOf(name);
 
                     ListViewItem it = new ListViewItem(name);
                     it.SubItems.Add(pid.ToString());
@@ -478,8 +482,9 @@ namespace SysInfoDash
                     it.SubItems.Add(_vramOk ? vramMB.ToString() : "-");
                     it.SubItems.Add(cpuPct >= 0 ? cpuPct.ToString("0.0") : "-");
                     it.SubItems.Add(runOk && run > TimeSpan.Zero ? FormatSpan(run) : "-");
+                    it.SubItems.Add(purpose);
                     it.SubItems.Add(verdict);
-                    it.ToolTipText = verdict;
+                    it.ToolTipText = name + "（" + purpose + "）\r\n" + verdict;
                     it.Tag = killable ? (object)pid : null;   // Tag 为空 = 不可结束，KillSelected 会跳过
                     it.Checked = autoCheck;
                     if (autoCheck) { _autoChecked++; it.ForeColor = Color.FromArgb(160, 40, 40); }
@@ -546,8 +551,8 @@ namespace SysInfoDash
         private void RefreshStatus()
         {
             string text = "共 " + _total + " 进程 · 排除系统/自身 " + _protectedCount + " · ";
-            if (_suspicious == 0) text += "可疑 0";
-            else text += "可疑 " + _suspicious + "，已勾选 " + _autoChecked;
+            if (_suspicious == 0) text += "可清理候选 0";
+            else text += "可清理候选 " + _suspicious + "，已勾选 " + _autoChecked;
             if (_modelProcCount > 0) text += " · 模型服务 " + _modelProcCount + "（见模型页）";
             if (!_vramOk) text += " · 显存数据不可用";
             _status.Text = text;
@@ -766,6 +771,222 @@ namespace SysInfoDash
                 || lower == "ollama_llama_server" || lower.StartsWith("lmstudio") || lower == "lms";
         }
 
+        // 常见进程「用途」词典：按关键词匹配、取最长命中，只回答“这程序是干什么的”，
+        // 免得用户对着一堆 exe 名字瞎猜该不该结束。命中不到再按名字特征归类。
+        private static readonly string[][] Purposes = new string[][]
+        {
+            new string[] { "ollama app", "本地大模型服务的外壳" },
+            new string[] { "ollama", "本地大模型服务（跑模型用）" },
+            new string[] { "llama-server", "大模型推理进程（真正装载模型权重）" },
+            new string[] { "lmstudio", "本地大模型工作台" },
+            new string[] { "koboldcpp", "本地大模型推理" },
+            new string[] { "comfyui", "本地 AI 生图 / 生视频工作台" },
+            new string[] { "doubao", "豆包（本助手）" },
+            new string[] { "cursor", "Cursor 编辑器（AI 编程）" },
+            new string[] { "chrome", "Chrome 浏览器" },
+            new string[] { "msedge", "Edge 浏览器" },
+            new string[] { "firefox", "Firefox 浏览器" },
+            new string[] { "opera", "Opera 浏览器" },
+            new string[] { "brave", "Brave 浏览器" },
+            new string[] { "360se", "360 安全浏览器" },
+            new string[] { "360chrome", "360 极速浏览器" },
+            new string[] { "qqbrowser", "QQ 浏览器" },
+            new string[] { "sogouexplorer", "搜狗浏览器" },
+            new string[] { "iexplore", "IE 浏览器" },
+            new string[] { "wechatappex", "微信小程序进程" },
+            new string[] { "wechat", "微信" },
+            new string[] { "weixin", "微信" },
+            new string[] { "wxwork", "企业微信" },
+            new string[] { "qqmusic", "QQ 音乐" },
+            new string[] { "qqpctray", "腾讯电脑管家（托盘）" },
+            new string[] { "qq", "QQ / 腾讯系程序" },
+            new string[] { "tim", "TIM（办公版 QQ）" },
+            new string[] { "dingtalk", "钉钉" },
+            new string[] { "feishu", "飞书" },
+            new string[] { "lark", "飞书" },
+            new string[] { "wemeetapp", "腾讯会议" },
+            new string[] { "zoom", "Zoom 会议" },
+            new string[] { "teams", "Teams" },
+            new string[] { "wps", "WPS Office" },
+            new string[] { "winword", "Word 文档" },
+            new string[] { "excel", "Excel 表格" },
+            new string[] { "powerpnt", "PowerPoint 演示" },
+            new string[] { "outlook", "Outlook 邮件" },
+            new string[] { "onenote", "OneNote 笔记" },
+            new string[] { "acrord32", "Acrobat 阅读 PDF" },
+            new string[] { "foxitreader", "福昕阅读器（PDF）" },
+            new string[] { "devenv", "Visual Studio" },
+            new string[] { "code", "VS Code 编辑器" },
+            new string[] { "idea64", "IntelliJ IDEA" },
+            new string[] { "pycharm64", "PyCharm" },
+            new string[] { "webstorm64", "WebStorm" },
+            new string[] { "goland64", "GoLand" },
+            new string[] { "clion64", "CLion" },
+            new string[] { "rider64", "Rider" },
+            new string[] { "studio64", "Android Studio" },
+            new string[] { "sublime_text", "Sublime Text" },
+            new string[] { "notepad++", "Notepad++ 文本编辑" },
+            new string[] { "notepad", "记事本" },
+            new string[] { "navicat", "Navicat 数据库工具" },
+            new string[] { "dbeaver", "DBeaver 数据库工具" },
+            new string[] { "ssms", "SQL Server 管理工具" },
+            new string[] { "postman", "Postman 接口调试" },
+            new string[] { "fiddler", "Fiddler 抓包" },
+            new string[] { "wireshark", "Wireshark 抓包" },
+            new string[] { "vmmem", "WSL / 虚拟机的内存占用" },
+            new string[] { "vmcompute", "Hyper-V 虚拟机服务" },
+            new string[] { "docker", "Docker 容器" },
+            new string[] { "powershell", "PowerShell 命令行" },
+            new string[] { "pwsh", "PowerShell 7 命令行" },
+            new string[] { "windowsterminal", "Windows 终端" },
+            new string[] { "conhost", "命令行宿主窗口" },
+            new string[] { "cmd", "cmd 命令行" },
+            new string[] { "fastgithub", "GitHub 访问加速工具" },
+            new string[] { "steam++", "Steam 加速 / 网络工具" },
+            new string[] { "watt toolkit", "网络加速工具箱" },
+            new string[] { "git", "Git 版本控制" },
+            new string[] { "pythonw", "Python 脚本（无窗口）" },
+            new string[] { "python", "Python 脚本 / 程序" },
+            new string[] { "node", "Node.js 程序" },
+            new string[] { "javaw", "Java 程序（无窗口）" },
+            new string[] { "java", "Java 程序" },
+            new string[] { "dotnet", ".NET 程序" },
+            new string[] { "ffmpeg", "音视频转码" },
+            new string[] { "nginx", "Web 服务（nginx）" },
+            new string[] { "mysqld", "MySQL 数据库" },
+            new string[] { "postgres", "PostgreSQL 数据库" },
+            new string[] { "sqlservr", "SQL Server 数据库" },
+            new string[] { "mongod", "MongoDB 数据库" },
+            new string[] { "redis", "Redis 缓存服务" },
+            new string[] { "photoshop", "Photoshop 图像处理" },
+            new string[] { "illustrator", "Illustrator 矢量绘图" },
+            new string[] { "premiere", "Premiere 视频剪辑" },
+            new string[] { "afterfx", "After Effects 特效" },
+            new string[] { "jianying", "剪辑（视频编辑）" },
+            new string[] { "capcut", "剪辑（视频编辑）" },
+            new string[] { "resolve", "达芬奇调色 / 剪辑" },
+            new string[] { "blender", "Blender 三维建模" },
+            new string[] { "potplayer", "PotPlayer 播放器" },
+            new string[] { "vlc", "VLC 播放器" },
+            new string[] { "mpc-hc64", "MPC-HC 播放器" },
+            new string[] { "cloudmusic", "网易云音乐" },
+            new string[] { "spotify", "Spotify 音乐" },
+            new string[] { "foobar2000", "foobar2000 音乐" },
+            new string[] { "thunder", "迅雷下载" },
+            new string[] { "baidunetdisk", "百度网盘" },
+            new string[] { "aliyundrive", "阿里云盘" },
+            new string[] { "onedrive", "OneDrive 云同步" },
+            new string[] { "dropbox", "Dropbox 云同步" },
+            new string[] { "qbittorrent", "qBittorrent 下载" },
+            new string[] { "idman", "IDM 下载器" },
+            new string[] { "bandizip", "Bandizip 压缩工具" },
+            new string[] { "7zfm", "7-Zip 压缩工具" },
+            new string[] { "winrar", "WinRAR 压缩工具" },
+            new string[] { "steamwebhelper", "Steam 内置浏览器" },
+            new string[] { "steam", "Steam 游戏平台" },
+            new string[] { "epicgameslauncher", "Epic 游戏平台" },
+            new string[] { "wegame", "WeGame 游戏平台" },
+            new string[] { "battle.net", "暴雪战网" },
+            new string[] { "nvcontainer", "NVIDIA 驱动服务" },
+            new string[] { "nvsphelper64", "NVIDIA 显卡驱动组件" },
+            new string[] { "nvidia overlay", "NVIDIA 游戏内覆盖层（录屏 / 滤镜）" },
+            new string[] { "nvspcaps64", "NVIDIA 录屏组件" },
+            new string[] { "nvtelemetry", "NVIDIA 遥测上传" },
+            new string[] { "igfxem", "Intel 核显管理" },
+            new string[] { "obs64", "OBS 录屏 / 直播" },
+            new string[] { "msmpeng", "Windows Defender 杀毒引擎" },
+            new string[] { "securityhealthservice", "Windows 安全中心" },
+            new string[] { "avp", "卡巴斯基杀毒" },
+            new string[] { "huorong", "火绒安全" },
+            new string[] { "360tray", "360 安全卫士（托盘）" },
+            new string[] { "sunloginclient", "向日葵远程控制" },
+            new string[] { "todesk", "ToDesk 远程控制" },
+            new string[] { "anydesk", "AnyDesk 远程控制" },
+            new string[] { "teamviewer", "TeamViewer 远程控制" },
+            new string[] { "rustdesk", "RustDesk 远程控制" },
+            new string[] { "clash", "代理客户端（Clash 系）" },
+            new string[] { "v2ray", "代理客户端（V2Ray）" },
+            new string[] { "sing-box", "代理客户端" },
+            new string[] { "openvpn", "VPN 客户端" },
+            new string[] { "wireguard", "VPN 客户端" },
+            new string[] { "explorer", "资源管理器（桌面 / 文件窗口）" },
+            new string[] { "systemsettings", "Windows 设置" },
+            new string[] { "taskmgr", "任务管理器" },
+            new string[] { "regedit", "注册表编辑器" },
+            new string[] { "mmc", "Windows 管理控制台" },
+            new string[] { "searchhost", "开始菜单搜索" },
+            new string[] { "runtimebroker", "UWP 应用代理（系统）" },
+            new string[] { "shellexperiencehost", "桌面外壳（系统）" },
+            new string[] { "startmenuexperiencehost", "开始菜单（系统）" },
+            new string[] { "textinputhost", "输入法候选窗（系统）" },
+            new string[] { "ctfmon", "输入法框架（系统）" },
+            new string[] { "audiodg", "音频设备（系统）" },
+            new string[] { "spoolsv", "打印后台（系统）" },
+            new string[] { "dwm", "桌面窗口管理（系统）" },
+            new string[] { "svchost", "Windows 服务宿主（系统）" },
+            new string[] { "lsass", "本地安全认证（系统）" },
+            new string[] { "csrss", "Windows 子系统（系统）" },
+            new string[] { "winlogon", "登录管理（系统）" },
+            new string[] { "dllhost", "COM 组件宿主（系统）" },
+            new string[] { "sihost", "系统托盘宿主（系统）" },
+            new string[] { "hwinfo", "硬件监控工具" },
+            new string[] { "aida64", "硬件检测工具" },
+            new string[] { "gpuz", "GPU-Z 显卡检测" },
+            new string[] { "cpuz", "CPU-Z 处理器检测" },
+            new string[] { "crystaldiskinfo", "硬盘健康检测" },
+            new string[] { "ccleaner", "系统清理工具" },
+            new string[] { "cleanmgr", "Windows 磁盘清理" },
+            new string[] { "msiexec", "安装 / 卸载程序（Windows Installer）" },
+            new string[] { "officeclicktorun", "Office 更新组件" },
+            new string[] { "googleupdate", "Google 更新程序" },
+            new string[] { "wuauclt", "Windows 更新" },
+            new string[] { "usoclient", "Windows 更新" }
+        };
+
+        private static string PurposeOf(string name)
+        {
+            if (String.IsNullOrEmpty(name)) return "未知";
+            string lower = name.ToLowerInvariant();
+            string best = null;
+            int bestLen = 0;
+            foreach (string[] e in Purposes)
+            {
+                if (e[0].Length <= bestLen) continue;
+                if (KeywordHit(lower, e[0]))
+                {
+                    best = e[1];
+                    bestLen = e[0].Length;
+                }
+            }
+            if (best != null) return best;
+
+            // 没收录/没命中关键词的按名字特征给个方向，别只写“未知”
+            if (lower.IndexOf("service", StringComparison.Ordinal) >= 0) return "某个软件的后台服务";
+            if (lower.IndexOf("update", StringComparison.Ordinal) >= 0) return "某个软件的更新程序";
+            if (lower.IndexOf("helper", StringComparison.Ordinal) >= 0) return "某个软件的辅助进程";
+            if (lower.IndexOf("setup", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("install", StringComparison.Ordinal) >= 0) return "安装 / 升级程序";
+            if (lower.IndexOf("host", StringComparison.Ordinal) >= 0) return "某个软件的宿主进程";
+            return "未收录的程序（看它有没有窗口、是否空转再判断）";
+        }
+
+        // 关键词必须“整词开头”命中：等于、以它开头，或前面紧挨空格 / - _ . ，
+        // 否则 "fastgithub" 会因为含 "git" 被错标成 Git。（纯 contains 太容易误判）
+        private static bool KeywordHit(string lowerName, string kw)
+        {
+            if (lowerName == kw) return true;
+            if (lowerName.StartsWith(kw, StringComparison.Ordinal)) return true;
+            int idx = lowerName.IndexOf(kw, StringComparison.Ordinal);
+            while (idx > 0)
+            {
+                char prev = lowerName[idx - 1];
+                if (prev == ' ' || prev == '-' || prev == '_' || prev == '.' || prev == '\\' || prev == '/')
+                    return true;
+                idx = lowerName.IndexOf(kw, idx + 1, StringComparison.Ordinal);
+            }
+            return false;
+        }
+
         private static bool IsProtected(string name, int pid)
         {
             if (pid <= 4) return true;
@@ -873,3 +1094,4 @@ namespace SysInfoDash
         }
     }
 }
+

@@ -84,7 +84,7 @@ internal static class ModelTest
             {
                 Console.WriteLine("  " + it.Text + " pid=" + it.SubItems[1].Text + " 类型=" + it.SubItems[2].Text
                     + " 内存=" + it.SubItems[3].Text + " 显存=" + it.SubItems[4].Text + " cpu=" + it.SubItems[5].Text
-                    + " | " + it.SubItems[7].Text);
+                    + " | 用途=" + it.SubItems[7].Text + " | " + it.SubItems[8].Text);
                 if (++n >= 8) break;
             }
         }
