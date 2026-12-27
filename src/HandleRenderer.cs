@@ -31,7 +31,7 @@ namespace SysInfoDash
                 case "mem": return p.Mem;
                 case "gpu": return p.Gpu;
                 case "gpumem": return p.GpuMem;
-                case "netdown": return p.Net;
+                case "netdown": return p.NetDl;
                 case "netup": return p.Temp;
                 default: return p.Text;
             }
@@ -156,7 +156,7 @@ namespace SysInfoDash
             }
 
             int n = (ids == null) ? 0 : ids.Count;
-            if (n == 0 || s == null) return;
+            if (n == 0) return;   // 采样还没到（s == null）时也要画底轨，避免刚启动那一两秒把手是“空壳”
 
             int len = vertical ? h : w;       // 把手长度方向尺寸（约 120）
             int thick = vertical ? w : h;     // 把手厚度方向尺寸（约 14）
@@ -170,7 +170,7 @@ namespace SysInfoDash
             if (areaLen0 < 4 || (n > 1 && areaLen1 < 4)) return;
 
             // 先画轨道（底衬）：即使数值为 0 也能看出把手在工作，不会像“没显示”
-            using (Brush track = new SolidBrush(Color.FromArgb(60, p.Text)))
+            using (Brush track = new SolidBrush(Color.FromArgb(90, p.Text)))   // 90：数值为 0 时底轨也清楚可见
             {
                 if (vertical)
                 {
@@ -187,7 +187,7 @@ namespace SysInfoDash
             for (int k = 0; k < n; k++)
             {
                 string id = ids[k];
-                double r = DockMetrics.Ratio(id, s);
+                double r = (s == null) ? 0.0 : DockMetrics.Ratio(id, s);
                 Color c = DockMetrics.Color(id, p);
 
                 int segLength = (n == 1 || k == 0) ? areaLen0 : areaLen1;

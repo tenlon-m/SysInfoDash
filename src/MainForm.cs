@@ -16,6 +16,7 @@ namespace SysInfoDash
     internal class Palette
     {
         public Color Bg, Border, Text, Dim, Slot, Warn;
+        public Color NetDl;   // 把手/面板里的“下载”专用色：不能和显存（GpuMem）同色，否则把手上两条分不清
         public Color Cpu, Mem, Gpu, GpuMem, Net, Temp, Disk, ReadLed, WriteLed;
     }
 
@@ -1401,6 +1402,7 @@ namespace SysInfoDash
                 _p.Gpu = Color.FromArgb(142, 36, 170);
                 _p.GpuMem = Color.FromArgb(0, 172, 193);
                 _p.Net = Color.FromArgb(0, 172, 193);
+                _p.NetDl = Color.FromArgb(38, 200, 170);     // 青绿：和显存的青蓝在把手上能分清
                 _p.Temp = Color.FromArgb(230, 74, 25);
                 _p.Disk = Color.FromArgb(245, 124, 0);
                 _p.ReadLed = Color.FromArgb(67, 160, 71);
@@ -1419,6 +1421,7 @@ namespace SysInfoDash
                 _p.Gpu = Color.FromArgb(186, 104, 200);
                 _p.GpuMem = Color.FromArgb(77, 208, 225);
                 _p.Net = Color.FromArgb(77, 208, 225);
+                _p.NetDl = Color.FromArgb(0, 150, 136);      // 深青绿：浅色主题下同样能区分
                 _p.Temp = Color.FromArgb(255, 138, 101);
                 _p.Disk = Color.FromArgb(255, 183, 77);
                 _p.ReadLed = Color.FromArgb(129, 199, 132);
