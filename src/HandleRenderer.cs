@@ -49,28 +49,30 @@ namespace SysInfoDash
                 case "gpu": r = s.GpuUsage.HasValue ? s.GpuUsage.Value / 100.0 : 0; break;
                 case "gpumem": r = (double)s.GpuDedUsedMB / Math.Max(1UL, s.GpuDedTotalMB); break;
 
-                // 把手网速条按“链路利用率”显示（相对**单块物理网卡**速率），能真实反映速度大小并随速度变化；
-                // 采集端已排除 Hyper-V/WSL/VPN 等虚拟网卡（它们的 10Gbps 链路速率会把比例压成几个像素）。
-                // 再用 sqrt 缩放，使低速也肉眼可见，同时避免稳态下载时把条“顶满”而看不出变化。
-                // 若链路利用率拿不到（没有物理网卡），回退到相对峰值。
-                case "netdown":
-                    r = (s.NetDownRatio > 0)
-                        ? s.NetDownRatio
-                        : (s.NetLinkBits > 0
-                            ? (s.NetDownBps * 8.0) / s.NetLinkBits
-                            : (s.NetDownPeak > 0 ? s.NetDownBps / s.NetDownPeak : 0));
-                    r = Math.Sqrt(Math.Min(1.0, Math.Max(0.0, r)));
-                    break;
-                case "netup":
-                    r = (s.NetUpRatio > 0)
-                        ? s.NetUpRatio
-                        : (s.NetLinkBits > 0
-                            ? (s.NetUpBps * 8.0) / s.NetLinkBits
-                            : (s.NetUpPeak > 0 ? s.NetUpBps / s.NetUpPeak : 0));
-                    r = Math.Sqrt(Math.Min(1.0, Math.Max(0.0, r)));
-                    break;
+                // 把手网速条：用**对数刻度**把字节/秒映射成比例。
+                // 之前按“链路利用率”再开根号，千兆/2.5G 网卡下几 MB/s 只占链路 1%~2%，
+                // 开根号后也不到 15%，再把 120px 的把手对半分，实际只有两三像素——
+                // 看上去就是“明明在下东西，把手一点不动”。对数刻度让 100KB/s 也能看出在动，
+                // 100MB/s 打满；具体数值悬停把手的提示气泡里会给出精确值。
+                case "netdown": r = NetScale(s.NetDownBps); break;
+                case "netup": r = NetScale(s.NetUpBps); break;
             }
             if (r < 0) r = 0; if (r > 1) r = 1;
+            return r;
+        }
+
+        // ===== 把手网速条的刻度 =====
+        // 64KB/s 当作刻度起点（低于它基本贴底，等于“安静”），100MB/s 打满。
+        // 中间这段用 log(1 + x/起点) 压缩：300KB/s 约 21%、1MB/s 约 38%、10MB/s 约 69%、50MB/s 约 93%。
+        private const double NetAnchor = 64.0 * 1024.0;
+        private const double NetFull = 100.0 * 1024.0 * 1024.0;
+
+        private static double NetScale(double bytesPerSec)
+        {
+            if (bytesPerSec <= 0) return 0;
+            double r = Math.Log(1.0 + bytesPerSec / NetAnchor) / Math.Log(1.0 + NetFull / NetAnchor);
+            if (r < 0) r = 0;
+            if (r > 1) r = 1;
             return r;
         }
 
