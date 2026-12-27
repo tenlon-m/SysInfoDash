@@ -22,6 +22,17 @@ namespace SysInfoDash
         [DllImport("user32.dll")]
         internal static extern IntPtr GetForegroundWindow();
 
+        // ---------- 置顶（把把手提到最前，不抢焦点） ----------
+        internal static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        internal const uint SWP_NOSIZE = 0x0001;
+        internal const uint SWP_NOMOVE = 0x0002;
+        internal const uint SWP_NOACTIVATE = 0x0010;
+        internal const uint SWP_SHOWWINDOW = 0x0040;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int x, int y, int cx, int cy, uint flags);
+
         [DllImport("user32.dll")]
         internal static extern int GetWindowThreadProcessId(IntPtr hWnd, out int processId);
 

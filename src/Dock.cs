@@ -149,6 +149,18 @@ namespace SysInfoDash
             _config.DockCollapsed = (State == DockState.DockedHandle);
         }
 
+        /// <summary>
+        /// 按当前状态重新套一遍矩形（不改状态、不动配置）。
+        /// 用于自愈：分层窗口偶发被系统改成 0 尺寸、显示器分辨率/工作区变化、
+        /// 或者窗口被别的程序挪动后，把手会“看不见”，靠它把位置尺寸拉回来。
+        /// </summary>
+        public void Reapply()
+        {
+            if (State == DockState.Free) return;
+            Rectangle r = Rect(State == DockState.DockedHandle);
+            _form.SetBounds(r.X, r.Y, r.Width, r.Height);
+        }
+
         private void Apply(Rectangle r)
         {
             _form.SetBounds(r.X, r.Y, r.Width, r.Height);

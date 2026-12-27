@@ -28,7 +28,7 @@ namespace SysInfoDash
         private int RowGap = 5;
         private int PadX = 10;
         private int PadY = 10;
-        private int LabelW = 46;
+        private int LabelW = 56;
         private int BarW = 70;
         private int HandleLen = 120;      // 把手长度
         private int HandleThick = 10;     // 把手厚度（太薄看不清双指标条，10 更易辨识）
@@ -37,6 +37,7 @@ namespace SysInfoDash
         private int _barH = 8;           // 条形高度（随字号缩放）
         private int _textOffY = 3;       // 文字纵向偏移（随字号缩放）
         private int _ledOffY = 6;        // 指示灯纵向偏移（随字号缩放）
+        private int SepH = 9;            // 类别分隔线的带宽（随字号缩放）
 
         private SysInfoCollector _collector;
         private AppConfig _config;
@@ -46,6 +47,10 @@ namespace SysInfoDash
         private ZombieCleanerForm _cleaner;
         private System.Windows.Forms.Timer _uiTimer;
         private int _tick;
+        private int _raiseMs = -100000;   // 上次把把手提到最前的时刻（TickCount）
+        private int _hoverSince = -100000; // 开始悬停的时刻（TickCount），到点才展开
+        private int _hoverArmed;          // 1=本次悬停还没展开过，避免展开后又反复触发
+        private string _tipText = "";     // 气泡当前内容，用来避免同样的文字每 200ms 重弹一次
         private SysInfoSnapshot _lastSnap;   // 上次重绘时用的快照，用于“有新数据才重绘”
 
         private Palette _p;
@@ -65,7 +70,6 @@ namespace SysInfoDash
         // 把手悬停：延迟 400ms 才展开，避免鼠标扫过边缘时误展开；悬停时显示实时数值气泡
         private System.Windows.Forms.Timer _hoverTimer;
         private ToolTip _tip;
-        private bool _hoverPending;
         private bool _hovering;
 
         // 菜单引用（用于刷新勾选状态）
@@ -397,6 +401,7 @@ namespace SysInfoDash
             if (Show(AppConfig.ItemCpu)) n++;
             if (Show(AppConfig.ItemCpuSpeed)) n++;
             if (Show(AppConfig.ItemCpuTemp)) n++;
+            if (Show(AppConfig.ItemCpuFan)) n++;
             if (Show(AppConfig.ItemMem)) n++;
             if (Show(AppConfig.ItemCommit)) n++;
             if (Show(AppConfig.ItemGpu)) n++;
@@ -406,7 +411,7 @@ namespace SysInfoDash
                 if (snap != null && snap.GpuSharedTotalMB > 0) n++;
             }
             if (Show(AppConfig.ItemGpuPower)) n++;
-            if (Show(AppConfig.ItemFan)) n++;
+            if (Show(AppConfig.ItemGpuFan)) n++;
             if (Show(AppConfig.ItemNet)) n++;
             if (Show(AppConfig.ItemNetTotal)) n++;
             if (Show(AppConfig.ItemDisk))
@@ -419,10 +424,53 @@ namespace SysInfoDash
             return n;
         }
 
+        // ---------- 分组（类别之间画一条细分隔线） ----------
+        // 组顺序：CPU → 内存 → GPU → 网络 → 磁盘 → 系统
+        private bool HasCpuGroup()
+        {
+            return Show(AppConfig.ItemCpu) || Show(AppConfig.ItemCpuSpeed)
+                || Show(AppConfig.ItemCpuTemp) || Show(AppConfig.ItemCpuFan);
+        }
+
+        private bool HasMemGroup() { return Show(AppConfig.ItemMem) || Show(AppConfig.ItemCommit); }
+
+        private bool HasGpuGroup()
+        {
+            return Show(AppConfig.ItemGpu) || Show(AppConfig.ItemGpuMem)
+                || Show(AppConfig.ItemGpuPower) || Show(AppConfig.ItemGpuFan);
+        }
+
+        private bool HasNetGroup() { return Show(AppConfig.ItemNet) || Show(AppConfig.ItemNetTotal); }
+
+        private bool HasDiskGroup()
+        {
+            return Show(AppConfig.ItemDisk) || Show(AppConfig.ItemDiskAct) || Show(AppConfig.ItemDiskIo);
+        }
+
+        private bool HasSysGroup(SysInfoSnapshot snap)
+        {
+            return Show(AppConfig.ItemUptime) || (Show(AppConfig.ItemBattery) && snap != null && snap.HasBattery);
+        }
+
+        /// <summary>可见分组数 - 1 = 需要画的分隔线条数（用来算窗口高度）。</summary>
+        private int SeparatorCount(SysInfoSnapshot snap)
+        {
+            int groups = 0;
+            if (HasCpuGroup()) groups++;
+            if (HasMemGroup()) groups++;
+            if (HasGpuGroup()) groups++;
+            if (HasNetGroup()) groups++;
+            if (HasDiskGroup()) groups++;
+            if (HasSysGroup(snap)) groups++;
+            return (groups > 1) ? groups - 1 : 0;
+        }
+
         private Size DesiredSize()
         {
+            SysInfoSnapshot snap = (_collector != null) ? _collector.Current : null;
             int rows = CountRows();
-            int h = PadY * 2 + rows * RowH + (rows > 0 ? (rows - 1) * RowGap : 0);
+            int seps = SeparatorCount(snap);
+            int h = PadY * 2 + rows * RowH + (rows > 0 ? (rows - 1) * RowGap : 0) + seps * SepH;
             if (h < PadY * 2 + RowH) h = PadY * 2 + RowH;
             return new Size(ScalePx(PanelW), ScalePx(h));
         }
@@ -437,7 +485,7 @@ namespace SysInfoDash
             RowGap = (int)Math.Round(5 * _s);
             PadX = (int)Math.Round(10 * _s);
             PadY = (int)Math.Round(10 * _s);
-            LabelW = (int)Math.Round(46 * _s);
+            LabelW = (int)Math.Round(56 * _s);
             BarW = (int)Math.Round(70 * _s);
             HandleLen = (int)Math.Round(120 * _s);
             HandleThick = (int)Math.Round(10 * _s);
@@ -445,6 +493,7 @@ namespace SysInfoDash
             _barH = (int)Math.Round(8 * _s);
             _textOffY = (int)Math.Round(3 * _s);
             _ledOffY = (int)Math.Round(6 * _s);
+            SepH = (int)Math.Round(9 * _s);   // 类别之间分隔线的带宽
         }
 
         // 96 基准逻辑像素 → 物理像素
@@ -606,13 +655,78 @@ namespace SysInfoDash
             // 悬浮托盘图标时显示系统信息：定期把最新快照写入托盘 ToolTip
             UpdateTrayTooltip();
 
-            // 贴边展开时，鼠标移出窗口则收回为把手
-            if (_dockCtl.State == DockState.DockedExpanded && !_dragging && (_menu == null || !_menu.Visible))
+            // 贴边状态自愈 + 悬停判定：不依赖 MouseEnter/MouseLeave 消息
+            UpdateDockHover();
+        }
+
+        // ================= 贴边悬停（轮询判定） =================
+
+        /// <summary>
+        /// 用光标位置直接判定悬停，而不是只靠 MouseEnter/MouseLeave。
+        /// 原因：窗口只有 6~10px 宽，鼠标消息很容易丢——窗口在光标下自动收合/展开、
+        /// 分层窗口（半透明）重绘、其它置顶窗口覆盖、开了“鼠标穿透”时，都收不到 MouseEnter，
+        /// 表现就是“偶尔悬停了也不展开、偶尔还卡住不收回”。每 200ms 用 Cursor.Position 判一次最稳。
+        /// </summary>
+        private void UpdateDockHover()
+        {
+            if (_dragging) return;
+            if (_menu != null && _menu.Visible) return;   // 右键菜单打开时不抢
+
+            Point cur = Cursor.Position;
+
+            if (_dockCtl.State == DockState.DockedHandle)
+            {
+                EnsureHandleVisible();
+                Rectangle hr = new Rectangle(PointToScreen(Point.Empty), Size);
+                hr.Inflate(4, 4);   // 边缘几像素也算进去，手不必“正中”把手
+                if (hr.Contains(cur))
+                {
+                    if (!_hovering) StartHover();
+                    // 展开不依赖 MouseEnter / 计时器：每 200ms 轮询里按时间判定，
+                    // 就算鼠标消息丢了、计时器被反复重启，也一定会在 0.4 秒后展开
+                    else if (_hoverArmed == 1 && Environment.TickCount - _hoverSince >= 400)
+                        ExpandFromHandle();
+                }
+                else if (_hovering) StopHover();
+            }
+            else if (_dockCtl.State == DockState.DockedExpanded)
             {
                 Rectangle r = new Rectangle(PointToScreen(Point.Empty), Size);
                 r.Inflate(2, 2);
-                if (!r.Contains(Cursor.Position)) CollapseToHandle();
+                if (!r.Contains(cur)) CollapseToHandle();
             }
+        }
+
+        /// <summary>
+        /// 把手自愈：尺寸被系统改成 0/位置与工作区不符时重新摆好；
+        /// 每隔几秒把把手重新提到最前（不抢焦点），避免被别的置顶窗口压住而“看不见”。
+        /// </summary>
+        private void EnsureHandleVisible()
+        {
+            try
+            {
+                Rectangle want = _dockCtl.Rect(true);
+                if (Width <= 0 || Height <= 0 || Bounds != want)
+                {
+                    _dockCtl.Reapply();
+                    AppLog.Info("handle: reapplied bounds -> " + want.Width + "x" + want.Height
+                        + " at " + want.X + "," + want.Y);
+                    Invalidate();
+                }
+
+                // 置顶修复：仅当用户开启了“置顶显示”，且当前确实是 TopMost 窗口
+                if (_config.TopMost && TopMost)
+                {
+                    int now = Environment.TickCount;
+                    if (now - _raiseMs > 3000)
+                    {
+                        _raiseMs = now;
+                        NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                    }
+                }
+            }
+            catch (Exception ex) { AppLog.Warn("handle-visible", ex); }
         }
 
         // ================= 贴边吸附 / 悬浮显隐 =================
@@ -623,6 +737,8 @@ namespace SysInfoDash
         {
             StopHover();
             _dockCtl.Expand();
+            _hoverSince = Environment.TickCount;   // 展开后重新计时，离开判定用
+            AppLog.Info("handle: expand from handle -> " + Width + "x" + Height);
             Invalidate();
         }
 
@@ -692,19 +808,24 @@ namespace SysInfoDash
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            StopHover();
+            // 把手状态交给 UpdateDockHover 轮询判定：气泡弹出、分层窗口重绘、
+            // 别的置顶窗口掠过都会产生瞬态 Leave，若在这里就收起，
+            // 悬停计时器会被反复重置，表现就是“悬停很久也不展开”。
+            if (!_dockCtl.IsHandle) StopHover();
         }
 
         // ================= 把手悬停 =================
 
         private void StartHover()
         {
+            if (_hovering) { ShowHandleTip(); return; }   // 已在悬停：只刷新气泡，绝不重启展开计时
             _hovering = true;
+            _hoverSince = Environment.TickCount;
+            _hoverArmed = 1;
             if (_hoverTimer != null)
             {
-                _hoverPending = true;
                 _hoverTimer.Stop();
-                _hoverTimer.Start();
+                _hoverTimer.Start();   // 快路径：正常情况 400ms 到点就展开
             }
             ShowHandleTip();
         }
@@ -712,7 +833,8 @@ namespace SysInfoDash
         private void StopHover()
         {
             _hovering = false;
-            _hoverPending = false;
+            _hoverArmed = 0;
+            _tipText = "";
             if (_hoverTimer != null) _hoverTimer.Stop();
             if (_tip != null) _tip.RemoveAll();
         }
@@ -720,9 +842,9 @@ namespace SysInfoDash
         private void OnHoverElapsed()
         {
             if (_hoverTimer != null) _hoverTimer.Stop();
-            if (!_hoverPending) return;
-            _hoverPending = false;
-            if (_dockCtl.IsHandle) ExpandFromHandle();
+            if (!_hovering || _hoverArmed != 1) return;
+            if (Environment.TickCount - _hoverSince < 350) return;   // 计时器被提前重启过，等下一轮
+            ExpandFromHandle();
         }
 
         // 把手上悬停时用气泡显示“选中指标”的实时数值；数据变化时刷新，但保持气泡可见
@@ -731,8 +853,11 @@ namespace SysInfoDash
             if (_tip == null || !_hovering) return;
             List<string> ids = DockMetrics.Valid(_config);
             string text = DockMetrics.TooltipText(ids, (_collector != null) ? _collector.Current : null, _config.Unit);
-            if (String.IsNullOrEmpty(text)) { _tip.RemoveAll(); return; }
-            _tip.Show(text, this, Width / 2 + 4, Height / 2, 4000);
+            if (String.IsNullOrEmpty(text)) { _tip.RemoveAll(); _tipText = ""; return; }
+            // 文字没变就不重新弹：每 200ms 重弹一次会让气泡闪，也会让鼠标悬停判定被打断
+            if (text == _tipText) return;
+            _tipText = text;
+            _tip.Show(text, this, Width / 2 + 6, Height / 2);   // 不设时长：悬停期间常显，收起时 RemoveAll
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -778,38 +903,90 @@ namespace SysInfoDash
 
             SysInfoSnapshot s = (_collector != null) ? _collector.Current : null;
             int y = PadY;
+            bool firstGroup = true;
             using (Brush text = new SolidBrush(p.Text))
             {
-                if (Show(AppConfig.ItemCpu)) y = DrawCpuRow(g, s, y, text);
-                if (Show(AppConfig.ItemCpuSpeed)) y = DrawFreqRow(g, s, y, text);
-                if (Show(AppConfig.ItemCpuTemp)) y = DrawTempRow(g, s, y, text);
-                if (Show(AppConfig.ItemMem)) y = DrawMemRow(g, s, y, text);
-                if (Show(AppConfig.ItemCommit)) y = DrawCommitRow(g, s, y, text);
-                if (Show(AppConfig.ItemGpu)) y = DrawGpuRow(g, s, y, text);
-                if (Show(AppConfig.ItemGpuMem))
+                // ---- CPU 组 ----
+                if (HasCpuGroup())
                 {
-                    y = DrawGpuMemRow(g, s, y, text);
-                    if (s != null && s.GpuSharedTotalMB > 0)
-                        y = DrawGpuSharedRow(g, s, y, text);
+                    if (!firstGroup) y = DrawSeparator(g, y);
+                    firstGroup = false;
+                    if (Show(AppConfig.ItemCpu)) y = DrawCpuRow(g, s, y, text);
+                    if (Show(AppConfig.ItemCpuSpeed)) y = DrawFreqRow(g, s, y, text);
+                    if (Show(AppConfig.ItemCpuTemp)) y = DrawTempRow(g, s, y, text);
+                    if (Show(AppConfig.ItemCpuFan)) y = DrawCpuFanRow(g, s, y, text);
                 }
-                if (Show(AppConfig.ItemGpuPower)) y = DrawGpuPowerRow(g, s, y, text);
-                if (Show(AppConfig.ItemFan)) y = DrawFanRow(g, s, y, text);
-                if (Show(AppConfig.ItemNet)) y = DrawNetRow(g, s, y, text);
-                if (Show(AppConfig.ItemNetTotal)) y = DrawNetTotalRow(g, s, y, text);
-                if (Show(AppConfig.ItemDisk))
+
+                // ---- 内存组 ----
+                if (HasMemGroup())
                 {
-                    if (s != null && s.Disks.Count > 0)
-                        foreach (DiskInfo d in s.Disks)
-                            y = DrawDiskRow(g, d, y, text);
-                    else
-                        y = DrawDiskRow(g, null, y, text);
+                    if (!firstGroup) y = DrawSeparator(g, y);
+                    firstGroup = false;
+                    if (Show(AppConfig.ItemMem)) y = DrawMemRow(g, s, y, text);
+                    if (Show(AppConfig.ItemCommit)) y = DrawCommitRow(g, s, y, text);
                 }
-                if (Show(AppConfig.ItemDiskAct)) y = DrawDiskActRow(g, s, y, text);
-                if (Show(AppConfig.ItemDiskIo)) y = DrawIoRow(g, s, y, text);
-                if (Show(AppConfig.ItemUptime)) y = DrawUptimeRow(g, s, y, text);
-                if (Show(AppConfig.ItemBattery) && s != null && s.HasBattery)
-                    y = DrawBatteryRow(g, s, y, text);
+
+                // ---- GPU 组 ----
+                if (HasGpuGroup())
+                {
+                    if (!firstGroup) y = DrawSeparator(g, y);
+                    firstGroup = false;
+                    if (Show(AppConfig.ItemGpu)) y = DrawGpuRow(g, s, y, text);
+                    if (Show(AppConfig.ItemGpuMem))
+                    {
+                        y = DrawGpuMemRow(g, s, y, text);
+                        if (s != null && s.GpuSharedTotalMB > 0)
+                            y = DrawGpuSharedRow(g, s, y, text);
+                    }
+                    if (Show(AppConfig.ItemGpuPower)) y = DrawGpuPowerRow(g, s, y, text);
+                    if (Show(AppConfig.ItemGpuFan)) y = DrawGpuFanRow(g, s, y, text);
+                }
+
+                // ---- 网络组 ----
+                if (HasNetGroup())
+                {
+                    if (!firstGroup) y = DrawSeparator(g, y);
+                    firstGroup = false;
+                    if (Show(AppConfig.ItemNet)) y = DrawNetRow(g, s, y, text);
+                    if (Show(AppConfig.ItemNetTotal)) y = DrawNetTotalRow(g, s, y, text);
+                }
+
+                // ---- 磁盘组 ----
+                if (HasDiskGroup())
+                {
+                    if (!firstGroup) y = DrawSeparator(g, y);
+                    firstGroup = false;
+                    if (Show(AppConfig.ItemDisk))
+                    {
+                        if (s != null && s.Disks.Count > 0)
+                            foreach (DiskInfo d in s.Disks)
+                                y = DrawDiskRow(g, d, y, text);
+                        else
+                            y = DrawDiskRow(g, null, y, text);
+                    }
+                    if (Show(AppConfig.ItemDiskAct)) y = DrawDiskActRow(g, s, y, text);
+                    if (Show(AppConfig.ItemDiskIo)) y = DrawIoRow(g, s, y, text);
+                }
+
+                // ---- 系统组 ----
+                if (HasSysGroup(s))
+                {
+                    if (!firstGroup) y = DrawSeparator(g, y);
+                    firstGroup = false;
+                    if (Show(AppConfig.ItemUptime)) y = DrawUptimeRow(g, s, y, text);
+                    if (Show(AppConfig.ItemBattery) && s != null && s.HasBattery)
+                        y = DrawBatteryRow(g, s, y, text);
+                }
             }
+        }
+
+        /// <summary>类别之间的细分隔线：占 SepH 的垂直空间，线画在正中间，不抢数据行的注意力。</summary>
+        private int DrawSeparator(Graphics g, int y)
+        {
+            int ly = y - RowGap + SepH / 2;
+            using (Pen pen = new Pen(Color.FromArgb(46, _p.Text)))
+                g.DrawLine(pen, PadX + 2, ly, PanelW - PadX - 2, ly);
+            return y + SepH;
         }
 
 
@@ -1008,19 +1185,22 @@ namespace SysInfoDash
             return y + RowH + RowGap;
         }
 
-        private int DrawFanRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        private int DrawCpuFanRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
         {
             string val = "N/A";
-            if (s != null && (s.CpuFanRpm.HasValue || s.GpuFanPct.HasValue))
-            {
-                // CPU 风扇是主板 Super I/O 报的 RPM，GPU 风扇 nvidia-smi 报的是百分比，单位不同不能混写
-                string cpu = s.CpuFanRpm.HasValue ? s.CpuFanRpm.Value.ToString("0") + "转" : "";
-                string gpu = s.GpuFanPct.HasValue ? s.GpuFanPct.Value.ToString("0") + "%" : "";
-                if (cpu != "" && gpu != "") val = cpu + " " + gpu;
-                else if (cpu != "") val = cpu;
-                else val = "GPU " + gpu;   // 只有显卡风扇时标明是 GPU 的，不然“0%”看不出是谁的
-            }
-            g.DrawString("风扇", _font, text, (float)PadX, (float)(y + _textOffY));
+            if (s != null && s.CpuFanRpm.HasValue)
+                val = s.CpuFanRpm.Value.ToString("0") + "转";
+            g.DrawString("CPU风扇", _font, text, (float)PadX, (float)(y + _textOffY));
+            DrawValue(g, y, val, text, AppConfig.ModeBoth, _smallFont);
+            return y + RowH + RowGap;
+        }
+
+        private int DrawGpuFanRow(Graphics g, SysInfoSnapshot s, int y, Brush text)
+        {
+            string val = "N/A";
+            if (s != null && s.GpuFanPct.HasValue)
+                val = s.GpuFanPct.Value.ToString("0") + "%";
+            g.DrawString("GPU风扇", _font, text, (float)PadX, (float)(y + _textOffY));
             DrawValue(g, y, val, text, AppConfig.ModeBoth, _smallFont);
             return y + RowH + RowGap;
         }
@@ -1066,7 +1246,7 @@ namespace SysInfoDash
                 val = s.DiskActivePct.ToString("0") + "%";
                 ratio = s.DiskActivePct / 100.0;
             }
-            DrawRowCore(g, y, "活动", _p.Disk, ratio, val, mode, text);
+            DrawRowCore(g, y, "忙时", _p.Disk, ratio, val, mode, text);
             return y + RowH + RowGap;
         }
 
@@ -1341,16 +1521,17 @@ namespace SysInfoDash
             AddShowItem(miItems, AppConfig.ItemCpu, "CPU利用率");
             AddShowItem(miItems, AppConfig.ItemCpuSpeed, "CPU频率");
             AddShowItem(miItems, AppConfig.ItemCpuTemp, "CPU温度");
+            AddShowItem(miItems, AppConfig.ItemCpuFan, "CPU风扇");
             AddShowItem(miItems, AppConfig.ItemMem, "内存");
             AddShowItem(miItems, AppConfig.ItemCommit, "提交内存(含页面文件)");
             AddShowItem(miItems, AppConfig.ItemGpu, "GPU利用率");
             AddShowItem(miItems, AppConfig.ItemGpuMem, "显存(含共享)");
             AddShowItem(miItems, AppConfig.ItemGpuPower, "GPU功耗/频率");
-            AddShowItem(miItems, AppConfig.ItemFan, "风扇转速");
+            AddShowItem(miItems, AppConfig.ItemGpuFan, "GPU风扇");
             AddShowItem(miItems, AppConfig.ItemNet, "网络速度");
             AddShowItem(miItems, AppConfig.ItemNetTotal, "累计流量");
             AddShowItem(miItems, AppConfig.ItemDisk, "磁盘容量");
-            AddShowItem(miItems, AppConfig.ItemDiskAct, "磁盘活动时间");
+            AddShowItem(miItems, AppConfig.ItemDiskAct, "磁盘忙时(%)");
             AddShowItem(miItems, AppConfig.ItemDiskIo, "磁盘读写灯");
             AddShowItem(miItems, AppConfig.ItemUptime, "系统运行时长");
             AddShowItem(miItems, AppConfig.ItemBattery, "电池(笔记本)");
@@ -1368,7 +1549,7 @@ namespace SysInfoDash
             AddModeItem(miModes, AppConfig.ItemGpuPower, "GPU功耗/频率");
             AddModeItem(miModes, AppConfig.ItemNet, "网络速度");
             AddModeItem(miModes, AppConfig.ItemDisk, "磁盘容量");
-            AddModeItem(miModes, AppConfig.ItemDiskAct, "磁盘活动时间");
+            AddModeItem(miModes, AppConfig.ItemDiskAct, "磁盘忙时");
             AddModeItem(miModes, AppConfig.ItemBattery, "电池");
             miModes.DropDownItems.Add(new ToolStripSeparator());
             AddModeAll(miModes, "全部：数字", AppConfig.ModeNumber);
@@ -1894,3 +2075,4 @@ namespace SysInfoDash
         }
     }
 }
+

@@ -22,7 +22,8 @@ namespace SysInfoDash
         public const string ItemUptime = "uptime";     // 系统运行时长
         public const string ItemDiskAct = "diskact";   // 最忙磁盘的活动时间 %
         public const string ItemGpuPower = "gpupower"; // GPU 功耗 / 频率
-        public const string ItemFan = "fan";           // CPU / GPU 风扇转速
+        public const string ItemCpuFan = "fancpu";     // CPU 风扇转速（跟着 CPU 组，放在温度下面）
+        public const string ItemGpuFan = "gpufan";     // GPU 风扇百分比（跟着 GPU 组，放在功耗下面）
         public const string ItemNetTotal = "nettotal"; // 开机以来累计流量
         public const string ItemBattery = "battery";   // 电池（笔记本才有）
 
@@ -63,7 +64,8 @@ namespace SysInfoDash
             Show[ItemUptime] = true;
             Show[ItemDiskAct] = true;
             Show[ItemGpuPower] = true;
-            Show[ItemFan] = true;
+            Show[ItemCpuFan] = true;
+            Show[ItemGpuFan] = true;
             Show[ItemNetTotal] = true;
             Show[ItemBattery] = true;
 
@@ -80,7 +82,8 @@ namespace SysInfoDash
             Mode[ItemUptime] = ModeNumber;
             Mode[ItemDiskAct] = ModeBoth;
             Mode[ItemGpuPower] = ModeBoth;
-            Mode[ItemFan] = ModeNumber;
+            Mode[ItemCpuFan] = ModeNumber;
+            Mode[ItemGpuFan] = ModeNumber;
             Mode[ItemNetTotal] = ModeNumber;
             Mode[ItemBattery] = ModeBoth;
         }
@@ -145,6 +148,16 @@ namespace SysInfoDash
                         if (mode != null)
                             foreach (KeyValuePair<string, object> kv in mode)
                                 if (kv.Value is string) c.Mode[kv.Key] = (string)kv.Value;
+
+                        // 旧配置兼容：v1.2.0 之前“风扇”是一个合并项（键名 fan），
+                        // 现在拆成 CPU 风扇（fancpu）和 GPU 风扇（gpufan），旧键同时映射到两项
+                        bool legacyFan;
+                        if (c.Show.TryGetValue("fan", out legacyFan))
+                        {
+                            c.Show[ItemCpuFan] = legacyFan;
+                            c.Show[ItemGpuFan] = legacyFan;
+                            c.Show.Remove("fan");
+                        }
                     }
                 }
             }
